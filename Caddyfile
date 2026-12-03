@@ -1,0 +1,18 @@
+# Таблица учёток (NocoDB): сертификат Let's Encrypt получается сам. Второго пароля перед NocoDB нет (31.10:
+# Safari на iPhone не прикладывал его к части запросов и спрашивал снова) — вход только в самом NocoDB, регистрация по приглашению
+{$SHEET_DOMAIN} {
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy nocodb:8080
+	log   # журнал запросов
+}
+
+# Кабинет Макса (01.12): вход по логину и паролю в самом кабинете. PANEL_DOMAIN пуст (у Димана) — блок только на localhost
+{$PANEL_DOMAIN:http://panel.localhost} {
+	header Strict-Transport-Security "max-age=31536000"
+	header X-Frame-Options DENY
+	header X-Content-Type-Options nosniff
+	header Referrer-Policy no-referrer
+	header Content-Security-Policy "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'"
+	reverse_proxy panel:8000
+	log
+}
