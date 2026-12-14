@@ -1169,8 +1169,8 @@ async def settle(db: asyncpg.Pool, order_id: int, who: str, wait_text: str | Non
     Уже подтверждён раньше — (заказ, учётка, None): ничего не отправляем повторно."""
     mode = await auto_issue(db)
     auto, creds = manual or mode != "off", mode == "creds"
-    order, stock, fresh = await confirm(db, order_id, who, issue=auto)
-    if not fresh:
+    order, stock, new = await confirm(db, order_id, who, issue=auto)
+    if not new:
         return order, stock, None
 
     queued = 0

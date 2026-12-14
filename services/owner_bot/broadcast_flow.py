@@ -20,7 +20,7 @@ TOPIC_PROMPT = ("Придумай короткое название темы р�
 def renew_examples() -> list[str]:
     """Оба варианта текста продления с примерными датами — для показа и теста."""
     now = datetime.now(timezone.utc)
-    return [aud.renew_text(now - timedelta(days=2), 12, now), aud.renew_text(now + timedelta(days=5), 12, now)]
+    return [aud.renew_text(now - timedelta(days=2), 12, now), aud.renew_text(now + timedelta(days=1), 12, now)]
 
 
 class BroadcastFlow:
