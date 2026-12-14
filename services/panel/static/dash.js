@@ -5,7 +5,7 @@ const SHOP_COLOR = { "GameNonStop": "s1", "PREMIUM MARKET": "s2" };
 const PAY_COLOR = { "Перевод": "s1", "ИП": "s2", "Крипта (Platega)": "s3" };
 const RANGES = [["7", "7 дней"], ["30", "30 дней"], ["90", "90 дней"], ["365", "Год"], ["month", "Этот месяц"], ["prev", "Прошлый месяц"]];
 
-const DASH = loadPref("panel-dash", { range: "30", shop: "" });
+const DASH = loadPref("panel-dash", { range: "30", shop: "", line: "" });   // line (14.12): "" — всё, subs — подписки, games — игры
 function loadPref(key, def) { try { return { ...def, ...JSON.parse(localStorage.getItem(key) || "{}") }; } catch { return def; } }
 function savePref(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch {} }
 
@@ -25,6 +25,11 @@ function bucketLabel(t, unit, long) {
   const [y, m, d] = t.split("-").map(Number);
   if (unit === "month") return long ? `${MON[m - 1]} ${y}` : `${MON[m - 1]}${m === 1 ? " " + String(y).slice(2) : ""}`;
   return (unit === "week" && long ? "неделя с " : "") + `${d} ${MON[m - 1]}`;
+}
+// подписки и игры раздельно (14.12): игры — допродажа в чатах подписок, реклама и свои расходы — на подписках
+function lineFilter(cur, onPick, lines) {
+  return h("div", { class: "seg" }, [["", "Подписки и игры"], ...Object.entries(lines)].map(([v, l]) =>
+    h("button", { class: v === cur ? "on" : "", onclick: () => onPick(v) }, l)));
 }
 function shopFilter(cur, onPick, shops) {
   return h("div", { class: "seg" }, [["", "Оба магазина"], ...shops.map((x) => [x, x])].map(([v, l]) =>
@@ -47,9 +52,9 @@ function dashView() {
       custom.querySelectorAll("input").forEach((x, i) => { x.value = i ? DASH.end : DASH.start; });
       load();
     } }, l)));
-  const shopBox = h("span", {});
+  const shopBox = h("span", {}), lineBox = h("span", {});
   page.append(h("div", { class: "page-head" }, h("h1", {}, "Дашборд"), dates),
-    h("div", { class: "filters" }, ranges, custom, shopBox), body);
+    h("div", { class: "filters" }, ranges, custom, shopBox, lineBox), body);
 
   async function load() {
     savePref("panel-dash", DASH);
@@ -57,12 +62,14 @@ function dashView() {
     body.classList.add("loading");
     let data, sum, hours = null;
     try {
-      [data, sum] = await Promise.all([api(`/api/dash?start=${a}&end=${b}&shop=${encodeURIComponent(DASH.shop)}`),
+      [data, sum] = await Promise.all([api(`/api/dash?start=${a}&end=${b}&shop=${encodeURIComponent(DASH.shop)}&line=${encodeURIComponent(DASH.line || "")}`),
         api("/api/ai/summary").catch(() => ({ items: [] }))]);
-      if (data.today) hours = await api(`/api/today?shop=${encodeURIComponent(DASH.shop)}`);
+      if (data.today && data.line !== "games") hours = await api(`/api/today?shop=${encodeURIComponent(DASH.shop)}`);
     } catch (e) { body.replaceChildren(h("div", { class: "empty" }, e.message)); return; }
     body.classList.remove("loading");
     shopBox.replaceChildren(shopFilter(DASH.shop, (v) => { DASH.shop = v; load(); }, data.shops));
+    DASH.line = data.line || "";
+    lineBox.replaceChildren(lineFilter(DASH.line, (v) => { DASH.line = v; load(); }, data.lines || {}));
     dates.textContent = data.today ? `${fmtDay(data.end)}, на ${hhmm(data.today.now)}`
       : data.start === data.end ? fmtDay(data.start) : `${fmtDay(data.start)} — ${fmtDay(data.end)}`;
     renderDash(body, data, sum.items[0], hours);
@@ -126,11 +133,25 @@ function renderDash(body, d, summary, hours) {
     legend);
   // три цифры учёта (06.12): деньги — как на картах, чистая прибыль — с закупкой сразу на весь проданный срок, долг клиентам
   const dt = d.debt || {};
+  const games = d.line === "games", subs = d.line === "subs", sp = d.split;
+  // «Подписки и игры»: в «Чистой прибыли» — сколько дала каждая линия
+  const splitNet = sp ? `подписки ${short(sp.subs.now.net)} (было ${short(sp.subs.prev.net)}) · игры ${short(sp.games.now.net)} (было ${short(sp.games.prev.net)})` : "";
+  if (games) {
+    // игры: выручка, закупка, наценка; рекламы, налога и долга у игр нет (всё на подписках)
+    const gTiles = h("div", { class: "tiles dash-tiles" },
+      tile("Наценка на играх", "выручка игр минус закупка игр; реклама, налог и прочие расходы — на подписках", t.net, p.net, rub, k(1),
+        t.net_margin != null ? `с каждых 100 ₽ остаётся ${Math.round(t.net_margin * 100)} ₽` + (t.games_draft ? ` · не проверено владельцем: ${num(t.games_draft)}` : "") : ""),
+      tile("Выручка игр", "сколько клиенты заплатили за игры", t.revenue, p.revenue, rub, k(1)),
+      tile("Закупка игр", "сколько заплатили за игры сами (без правки владельца — оценка)", t.expenses, p.expenses, rub, k(-1)),
+      tile("Продано игр", "сколько игр купили", t.sales, p.sales, (x) => num(x) + " шт", k(1),
+        t.sales ? `средний чек ${rub(t.avg_check)} (было ${rub(p.avg_check)})` : ""));
+    return renderGames(body, d, compare, gTiles, k);
+  }
   const three = [
-    tile("Деньги", "пришло минус всё, что реально заплатили — должно сходиться с картами, ИП и USDT", t.profit, p.profit, rub, k(1),
+    tile("Деньги", subs ? "пришло за подписки минус всё, что заплатили, кроме закупки игр" : "пришло минус всё, что реально заплатили — должно сходиться с картами, ИП и USDT", t.profit, p.profit, rub, k(1),
       t.games_draft ? `игр не проверено владельцем: ${num(t.games_draft)}` : ""),
     tile("Чистая прибыль", "учётки — сразу на весь проданный срок; только её можно забирать себе и вкладывать в рекламу", t.net, p.net, rub, k(1),
-      t.net_margin != null ? `с каждых 100 ₽ остаётся ${Math.round(t.net_margin * 100)} ₽ (было ${p.net_margin != null ? Math.round(p.net_margin * 100) : "—"} ₽)` : ""),
+      [t.net_margin != null ? `с каждых 100 ₽ остаётся ${Math.round(t.net_margin * 100)} ₽ (было ${p.net_margin != null ? Math.round(p.net_margin * 100) : "—"} ₽)` : "", splitNet].filter(Boolean).join(" · ")),
     h("a", { class: "tile tile-link", href: "#/repl" }, h("div", { class: "tl" }, "Долг клиентам — сейчас"),
       h("div", { class: "th2 muted" }, "оплаченные месяцы, которые ещё не выдали — все клиенты, оба магазина"),
       h("div", { class: "tpair" }, h("div", {}, h("div", { class: "tcap" }, "сейчас"), h("div", { class: "tv" }, rub(dt.amount)))),
@@ -143,9 +164,9 @@ function renderDash(body, d, summary, hours) {
       d.debt_period ? `набрали ${short(d.debt_period.added)} ₽ (${num(d.debt_period.added_m)} мес) · закрыли заменами ${short(d.debt_period.closed)} ₽` : "")];
   // одна сетка на все 12 плиток (06.12, Леонид: «сделай поровну и растяни, чтобы дыр не было»): в ряд 4 / 3 / 2 / 1 — делители 12
   const tiles = h("div", { class: "tiles dash-tiles" }, ...three,
-    tile("Выручка", "все деньги от клиентов, с играми", t.revenue, p.revenue, rub, k(1), [t.estimated ? `${pct(t.estimated / t.revenue, 0)} суммы — по прайсу (в чате суммы не нашли)` : "",
+    tile("Выручка", subs ? "деньги от клиентов за подписки, без игр" : "все деньги от клиентов, с играми", t.revenue, p.revenue, rub, k(1), [t.estimated ? `${pct(t.estimated / t.revenue, 0)} суммы — по прайсу (в чате суммы не нашли)` : "",
       t.games_n ? `игры: ${num(t.games_n)} шт на ${short(t.games_rev)}` : ""].filter(Boolean).join(" · ")),
-    tile("Расходы", "реклама, учётки, игры, личные, налог, эквайринг, прочее", t.expenses, p.expenses, rub, k(-1),
+    tile("Расходы", subs ? "реклама, учётки, личные, налог, эквайринг, прочее — без закупки игр" : "реклама, учётки, игры, личные, налог, эквайринг, прочее", t.expenses, p.expenses, rub, k(-1),
       [`реклама ${short(t.avito)}`, t.stock && `учётки ${short(t.stock)}`, t.games && `игры ${short(t.games)}`, t.personal && `личные ${short(t.personal)}`,
        t.tax && `налог ${short(t.tax)}`, t.acq && `эквайринг ${short(t.acq)}`, t.own && `прочее ${short(t.own)}`].filter(Boolean).join(" · ")),
     tile("Продаж", "сколько раз купили", t.sales, p.sales, (x) => num(x) + " шт", k(1)),
@@ -253,6 +274,37 @@ function renderDash(body, d, summary, hours) {
         h("div", { class: "grid2" }, byHour("Продажи по часам — сегодня и вчера", hint, "sales", "s3", (x) => num(x) + " шт"), funnel)]
       : [h("div", { class: "grid2" }, revenue, profit), h("div", { class: "grid2" }, costs, funnel)]),
     h("div", { class: "stack" }, months, kinds), h("div", { class: "grid2" }, pay, terms), h("div", { class: "stack" }, top), note);
+  sizeBars(body);
+}
+
+// дашборд игр (14.12): плитки, выручка и наценка по дням, деньги по месяцам — без рекламы, воронки и объявлений
+function renderGames(body, d, compare, tiles, k) {
+  const shops = d.shops.filter((x) => !DASH.shop || x === DASH.shop);
+  const labels = d.series.map((x) => bucketLabel(x.t, d.unit));
+  const tipTitle = (i) => bucketLabel(d.series[i].t, d.unit, true);
+  const unitWord = { day: "по дням", week: "по неделям", month: "по месяцам" }[d.unit];
+  const hint = "наведите на столбик — точные цифры";
+  const revenue = card(`Выручка игр ${unitWord}`, h("div", { class: "card-hint" }, hint), barChart({ buckets: labels, tipTitle,
+    series: shops.map((x) => ({ label: x, color: SHOP_COLOR[x] || "s3", values: d.series.map((b) => b.revenue[x] || 0) })) }));
+  const margin = card(`Наценка на играх ${unitWord}`, h("div", { class: "card-hint" }, "выручка игр минус закупка игр"), barChart({ buckets: labels, tipTitle, height: 200, stacked: false,
+    series: [{ label: "Наценка", color: "s3", values: d.series.map((b) => b.profit) }, { label: "Закупка игр", color: "s5", values: d.series.map((b) => b.games || 0) }] }));
+  const rows = {};
+  d.months.forEach((m) => { (rows[m.month] = rows[m.month] || []).push(m); });
+  const sum = (xs) => xs.reduce((a, m) => { ["sales", "revenue", "games", "profit"].forEach((x) => { a[x] = (a[x] || 0) + (m[x] || 0); }); return a; }, {});
+  const monthRows = Object.keys(rows).sort().reverse().map((x) => ({ label: bucketLabel(x, "month", true), ord: x, ...sum(rows[x]),
+    children: rows[x].sort((p, q) => q.revenue - p.revenue).map((m) => ({ label: m.shop, ...m })) }));
+  const col = (x, label, cls) => ({ label, cell: (n) => n[x] ? rub(n[x]) : "—", cls, val: (n) => n[x] || 0 });
+  const months = card("Игры по месяцам", h("div", { class: "card-hint" }, "нажмите на месяц ▸ — увидите каждый магазин отдельно"),
+    monthRows.length ? treeTable({ id: "dash-games-months", rows: monthRows,
+      columns: [{ label: "Месяц" }, { label: "Продано, шт", cell: (n) => n.sales ? num(n.sales) : "—", val: (n) => n.sales || 0 },
+        col("revenue", "Выручка"), col("games", "Закупка"), col("profit", "Наценка", "r b")],
+      total: { label: "Итого за период", ...sum(d.months) } }) : h("div", { class: "empty" }, "Игр за период нет"));
+  const note = h("div", { class: "foot-note muted" },
+    "Игры с 1 декабря — по утреннему списку в VK (бот находит в переписке, владелец проверяет): закупка — сколько заплатил сам ",
+    "(без правки владельца — оценка: цена минус 800 ₽, GTA 6 — 1000 ₽). Своих объявлений у игр нет — их покупают в чатах подписок, ",
+    "поэтому реклама Avito, налог, эквайринг и прочие расходы считаются на подписках.");
+  body.replaceChildren(compare, h("div", { class: "tiles-box" }, tiles), h("div", { class: "grid2" }, revenue, margin),
+    h("div", { class: "stack" }, months), note);
   sizeBars(body);
 }
 

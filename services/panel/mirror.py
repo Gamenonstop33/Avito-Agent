@@ -82,7 +82,9 @@ def requests(d, today: date) -> dict:
     for s in ["", *(x[0] for x in SHOPS)]:
         t = today.isoformat()                        # «Сегодня» — только на дашборде
         for a, b in [(t, t), *ranges(today)]:
-            out[key("/api/dash", start=a, end=b, shop=s)] = lambda a=a, b=b, s=s: analytics.dash(a, b, s, None, d)
+            for ln in ("", *analytics.LINES):       # подписки и игры раздельно (14.12)
+                out[key("/api/dash", start=a, end=b, shop=s, line=ln)] = (
+                    lambda a=a, b=b, s=s, ln=ln: analytics.dash(a, b, s, None, d, ln))
         for a, b in ranges(today):
             out[key("/api/ads", start=a, end=b, shop=s)] = lambda a=a, b=b, s=s: ads.ads(a, b, s, None, d)
             out[key("/api/demand", start=a, end=b, shop=s)] = lambda a=a, b=b, s=s: ads.demand(a, b, s, None, d)

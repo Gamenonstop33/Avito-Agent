@@ -557,6 +557,21 @@ async def facts(d, a: date, b: date, shop: str | None, until: datetime | None = 
             "stock": split(stock, sh_, shop), "tax": tax, "acq": acq, "games": game, "personal": personal, "full": full}
 
 
+# Подписки и игры раздельно (14.12, Макс: дашборд по играм и подпискам отдельно; решения Леонида 14.12): игры продают
+# допродажей в чатах подписок, своих объявлений у них нет — реклама Avito, свои расходы (авитологи, подарочные игры),
+# налог и эквайринг целиком на подписках; у игр — выручка, закупка и наценка (налог с игр не считаем, как и раньше).
+LINES = {"subs": "Подписки", "games": "Игры"}
+GAME_KEYS = ("games",)
+
+
+def only(f: dict, line: str | None) -> dict:
+    """Факты одной линии: subs — всё, кроме игр; games — только игры; пусто — всё как есть."""
+    if line not in LINES:
+        return f
+    keep = (lambda k: k not in GAME_KEYS) if line == "subs" else (lambda k: k in GAME_KEYS)
+    return {k: (v if keep(k) else []) for k, v in f.items()}
+
+
 def totals(f: dict) -> dict:
     t = {"revenue": sum(float(r["rev"] or 0) for r in f["sales"]), "estimated": sum(float(r["est"]) for r in f["sales"]),
          "sales": sum(r["n"] for r in f["sales"]), "est_sales": sum(r["est_n"] for r in f["sales"]),
@@ -716,9 +731,12 @@ async def top_items(d, a: date, b: date, pa: date, pb: date, shop: str | None, b
 
 
 @router.get("/dash")
-async def dash(start: str | None = None, end: str | None = None, shop: str = "", u=Depends(user), d=Depends(db)):
+async def dash(start: str | None = None, end: str | None = None, shop: str = "", u=Depends(user), d=Depends(db),
+               line: str = ""):   # line — в конце: mirror.py зовёт dash(a, b, shop, None, d) по порядку
     a, b = period(start, end)
     shop = shop if shop in {s[0] for s in SHOPS} else None
+    line = line if line in LINES else ""
+    games_only = line == "games"   # у игр нет объявлений, оплат по способу, сроков и долга — эти блоки не считаем
     span = (b - a).days + 1
     pa, pb = a - timedelta(days=span), a - timedelta(days=1)   # прошлый период той же длины — сразу перед выбранным
     from services.panel import ads, bids, replacements   # импортируют analytics
@@ -731,11 +749,15 @@ async def dash(start: str | None = None, end: str | None = None, shop: str = "",
         until = None if full_day else now - timedelta(days=1)
         today = {"now": now, "as_of": as_of, "full_day": full_day}
     f, prev = await facts(d, a, b, shop, None, live), await facts(d, pa, pb, shop, until, plive)
+    split_now = {k: totals(only(f, k)) for k in LINES}            # для «Всё»: сколько дали подписки и игры
+    split_prev = {k: totals(only(prev, k)) for k in LINES}
+    f, prev = only(f, line), only(prev, line)
     unit = unit_for(span)
     sh = "($3::text IS NULL OR shop = $3)"
-    by_pay = await d.fetch(f"SELECT pay, count(*) AS n, sum(revenue) AS revenue FROM panel.sales "
-                           f"WHERE day BETWEEN $1 AND $2 AND {sh} AND {NOT_OTHER} GROUP BY 1 ORDER BY 3 DESC NULLS LAST", a, b, shop)
-    by_term = await d.fetch(
+    by_pay = [] if games_only else await d.fetch(
+        f"SELECT pay, count(*) AS n, sum(revenue) AS revenue FROM panel.sales "
+        f"WHERE day BETWEEN $1 AND $2 AND {sh} AND {NOT_OTHER} GROUP BY 1 ORDER BY 3 DESC NULLS LAST", a, b, shop)
+    by_term = [] if games_only else await d.fetch(
         f"SELECT CASE product WHEN 'pc' THEN 'ПК' WHEN 'personal' THEN 'Личный' ELSE 'Консоль' END || ' · ' || "
         f"coalesce(months::text || ' мес', 'срок ?') AS label, count(*) AS n, sum(revenue) AS revenue FROM panel.sales "
         f"WHERE day BETWEEN $1 AND $2 AND {sh} AND {NOT_OTHER} GROUP BY 1 ORDER BY 3 DESC NULLS LAST LIMIT 12", a, b, shop)
@@ -754,20 +776,22 @@ async def dash(start: str | None = None, end: str | None = None, shop: str = "",
                 m["sales"] += r["n"]
     state = await d.fetchrow("SELECT value, at FROM panel.state WHERE key='avito_sync'")
     t, tp = totals(f), totals(prev)
-    for x, s, e, *day in ((t, a, b, None, live), (tp, pa, pb, until, plive)):
+    for x, s, e, *day in (() if games_only else ((t, a, b, None, live), (tp, pa, pb, until, plive))):
         x["ads"] = await bids.ads_working(d, s, e, shop, day[1])
         x["profit_per_ad"] = x["profit"] / x["ads"] if x["ads"] else None
         x.update(await bids.bid_totals(d, s, e, shop, until=day[0], live=day[1]))
     return {
         "start": a.isoformat(), "end": b.isoformat(), "prev_start": pa.isoformat(), "prev_end": pb.isoformat(),
-        "unit": unit, "shops": [s[0] for s in SHOPS], "today": today,
+        "unit": unit, "shops": [s[0] for s in SHOPS], "today": today, "line": line, "lines": LINES,
+        "split": None if line else {k: {"now": split_now[k], "prev": split_prev[k]} for k in LINES},
         "totals": t, "prev": tp, "series": series(f, a, b, unit),
-        "top_ads": await bids.top_ads(d, a, b, pa, pb, shop, until, plive),
+        "top_ads": {} if games_only else await bids.top_ads(d, a, b, pa, pb, shop, until, plive),
         "by_pay": [dict(r) for r in by_pay], "by_term": [dict(r) for r in by_term],
-        "top_items": await top_items(d, a, b, pa, pb, shop, until=until, live=plive),
+        "top_items": [] if games_only else await top_items(d, a, b, pa, pb, shop, until=until, live=plive),
         "spend_tree": tree,
-        "debt": await replacements.debt_now(d),
-        "debt_period": await debt.for_period(d, a, b), "debt_prev": await debt.for_period(d, pa, pb),
+        "debt": None if games_only else await replacements.debt_now(d),
+        "debt_period": None if games_only else await debt.for_period(d, a, b),
+        "debt_prev": None if games_only else await debt.for_period(d, pa, pb),
         "months": [{"month": k[0].isoformat(), "shop": k[1], **v,
                     "profit": v["revenue"] - v["avito"] - v["stock"] - v["tax"] - v["acq"] - v["own"] - v["games"]
                     - v["personal"]}
