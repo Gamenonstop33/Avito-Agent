@@ -67,7 +67,7 @@ class CompleteRound(BaseModel):
         return self
 
 
-async def accept(body: CompleteRound, d, cities, queries):
+async def accept(body: CompleteRound, d, cities, queries, *, history_only: bool = False):
     expected = {(c, q) for c in cities for q in queries}
     if {(x.city, x.query) for x in body.expected_groups} != expected:
         raise HTTPException(422, {"code": "round_scope_mismatch", "message": "Неверный набор городов и запросов"})
@@ -75,13 +75,23 @@ async def accept(body: CompleteRound, d, cities, queries):
         raise HTTPException(422, {"code": "round_scope_mismatch", "message": "Полный круг должен содержать все целевые выдачи"})
     payload = body.model_dump(mode="json")
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    # Delivery mode is deliberately outside the immutable collection payload.
+    history_ack = {"ok": True, "run_id": str(body.run_id), "history_only": True}
     # One connection/transaction: validation, durable event and status are atomic.
     async with d.acquire() as con, con.transaction():
         await con.execute("SELECT pg_advisory_xact_lock(hashtext($1))", f"market-round:{body.run_id}")
-        old = await con.fetchrow("SELECT payload_hash FROM market.full_rounds WHERE run_id=$1", body.run_id)
+        old = await con.fetchrow("SELECT payload_hash,bidder_done FROM market.full_rounds WHERE run_id=$1", body.run_id)
         if old:
             if old["payload_hash"] != digest:
                 raise HTTPException(409, {"code": "round_immutable_conflict", "message": "Завершённый круг нельзя изменить"})
+            if history_only:
+                # A live acknowledgement may have been lost. Only retire pending
+                # work, never requeue it or race the dispatcher's current claim.
+                if not old["bidder_done"]:
+                    await con.execute("SELECT pg_advisory_xact_lock(hashtext('market-round-worker'))")
+                    await con.execute("UPDATE market.full_rounds SET bidder_done=true "
+                                      "WHERE run_id=$1 AND NOT bidder_done", body.run_id)
+                return history_ack
             return {"ok": True, "idempotent": True, "run_id": str(body.run_id)}
         snapshots = await con.fetch("""
             SELECT s.id,s.city,s.query,s.at,s.pages,
@@ -112,11 +122,14 @@ async def accept(body: CompleteRound, d, cities, queries):
         previous = await con.fetchval("SELECT run_id FROM market.full_rounds WHERE round_at=$1", anchor)
         if previous is not None:
             raise HTTPException(409, {"code": "round_anchor_conflict", "message": "Эта выдача уже относится к другому завершённому кругу"})
-        await con.execute("""INSERT INTO market.full_rounds
-            (run_id,round_at,started_at,finished_at,snapshot_ids,unique_items,measured_items,closed_items,payload_hash)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)""",
+        done = "TRUE" if history_only else "DEFAULT"
+        await con.execute(f"""INSERT INTO market.full_rounds
+            (run_id,round_at,started_at,finished_at,snapshot_ids,unique_items,measured_items,closed_items,payload_hash,bidder_done)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,{done})""",
             body.run_id, anchor, body.started_at, body.finished_at, snapshot_ids,
             len(target_ids), len(target_ids) - closed, closed, digest)
+        if history_only:
+            return history_ack
         await con.execute("""INSERT INTO market.state(key,value,at) VALUES('collector','ok',$1)
             ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,at=EXCLUDED.at
             WHERE market.state.at<=EXCLUDED.at""", body.finished_at)

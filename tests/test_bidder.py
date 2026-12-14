@@ -22,7 +22,7 @@ def ctx(hour=19, **kw):
 
 def test_defaults_are_off_and_shops_differ():
     assert GNS["mode"] == "off" and PREM["mode"] == "off" and not GNS["pilot"]
-    assert GNS["style"] == "top" and PREM["style"] == "low" and PREM["night"] is None
+    assert GNS["style"] == "top" and PREM["style"] == "low" and PREM["night"] == GNS["night"]   # 11.12: ночь у обоих
 
 
 def test_limit_from_sale_economics():

@@ -1239,8 +1239,12 @@ async def cycle(d, shop: str, prefix: str) -> None:
     if cfg["mode"] not in ("advise", "auto"):
         return
     if cfg.get("strategy") == "market_test":
-        row = await d.fetchrow("SELECT run_id::text AS round_id,round_at FROM market.full_rounds "
-                               "WHERE finished_at<=now() ORDER BY round_at DESC LIMIT 1")
+        # Check the latest round first. An archived round must not trigger a
+        # bid or make the periodic fallback walk back to an older pending one.
+        row = await d.fetchrow("""SELECT run_id::text AS round_id,round_at FROM (
+            SELECT run_id,round_at,bidder_done FROM market.full_rounds
+            WHERE finished_at<=now() ORDER BY round_at DESC LIMIT 1
+        ) AS latest WHERE NOT bidder_done""")
         if row:
             if hasattr(d, "acquire"):
                 async with d.acquire() as con:

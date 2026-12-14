@@ -250,6 +250,11 @@ async def round_complete(body: market_rounds.CompleteRound, d=Depends(db)):
     return await market_rounds.accept(body, d, CITY, TARGET_QUERIES)
 
 
+@router.post("/round-history", dependencies=[Depends(token)])
+async def round_history(body: market_rounds.CompleteRound, d=Depends(db)):
+    return await market_rounds.accept(body, d, CITY, TARGET_QUERIES, history_only=True)
+
+
 @router.post("/serp", dependencies=[Depends(token)])
 async def serp(s: Serp, d=Depends(db)):
     it = s.items
