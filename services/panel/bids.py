@@ -24,6 +24,7 @@ from shared import alerts
 from shared.avito import AvitoClient
 
 log = logging.getLogger("panel.bids")
+VK_ALERTS_ENABLED = False  # 10.12: ручные смены сохраняются в bid_changes, без уведомлений VK.
 BIDS_EVERY = 3 * 60      # сверка ставок: ручную смену замечаем за 3 минуты
 OURS = timedelta(minutes=10)    # столько Avito может отдавать прежнюю ставку после смены биддером
 ALERT_ROWS = 15
@@ -45,6 +46,8 @@ CREATE INDEX IF NOT EXISTS bid_changes_item ON panel.bid_changes (item_id, at DE
 _locks: dict[str, asyncio.Lock] = {}
 _sending: dict[str, asyncio.Lock] = {}     # сверка и круг биддера не должны послать один алерт дважды
 _gone: dict[int, int] = {}      # объявление пропало из ответа Avito: верим со второго раза подряд
+_rec_lock = asyncio.Lock()     # Background and candidate checks share the 20/min endpoint.
+_rec_last_call = 0.0
 
 
 def lock(shop: str) -> asyncio.Lock:
@@ -75,6 +78,38 @@ def parse_rec(r) -> tuple[int | None, int | None, int | None]:
     return m.get("recBidPenny"), m.get("minBidPenny"), m.get("maxBidPenny")
 
 
+async def read_rec_once(av: AvitoClient, item: int):
+    """One read request, globally paced with background checks; never auto-retry."""
+    from shared.avito import AvitoError
+    global _rec_last_call
+    async with _rec_lock:
+        loop = asyncio.get_running_loop()
+        while (wait := REC_PAUSE - (loop.time() - _rec_last_call)) > 0:
+            await asyncio.sleep(wait)
+        token = await av._get_token()
+        _rec_last_call = loop.time()
+        response = await av._http.request("GET", f"/cpxpromo/1/getBids/{item}",
+                                          headers={"Authorization": "Bearer " + token})
+        if response.status_code >= 400:
+            raise AvitoError(f"getBids HTTP {response.status_code}", response.status_code)
+        try:
+            rec, lo, hi = parse_rec(response.json())
+        except (ValueError, AttributeError, TypeError):
+            raise AvitoError("getBids: invalid response") from None
+        if type(lo) is not int or type(hi) is not int or lo <= 0 or hi < lo \
+                or (rec is not None and (type(rec) is not int or rec < 0)):
+            raise AvitoError("getBids: missing or invalid bounds")
+        return rec, lo, hi
+
+
+async def save_rec(d, shop, item, values):
+    rec, lo, hi = values
+    await d.execute(
+        "INSERT INTO panel.avito_bids (item_id, shop, mode, rec_penny, min_penny, max_penny, rec_at) "
+        "VALUES ($1,$2,'none',$3,$4,$5,now()) ON CONFLICT (item_id) DO UPDATE SET rec_penny=EXCLUDED.rec_penny, "
+        "min_penny=EXCLUDED.min_penny, max_penny=EXCLUDED.max_penny, rec_at=now()", item, shop, rec, lo, hi)
+
+
 def manual_changes(prev: dict, got: dict, ours: dict, now: datetime) -> tuple[list[tuple], set[int], list[int]]:
     """Что поменялось не биддером. prev и got — {номер: (режим, копейки)}; ours — последняя смена биддером {номер:
     (было ₽, стало ₽, когда, принята, id журнала)}. Возвращает: ручные смены (номер, было, стало); кого пока не
@@ -89,10 +124,10 @@ def manual_changes(prev: dict, got: dict, ours: dict, now: datetime) -> tuple[li
             continue
         o = ours.get(item)
         if o and now - o[2] < OURS and new[0] == "manual" and new[1] is not None:
-            if o[0] is not None and abs(new[1] / 100 - o[0]) < 0.5 and o[3]:
+            if o[0] is not None and new[1] == round(o[0] * 100) and o[3]:
                 wait.add(item)
                 continue
-            if abs(new[1] / 100 - o[1]) < 0.5:
+            if new[1] == round(o[1] * 100):
                 if not o[3]:
                     confirmed.append(o[4])
                 continue
@@ -106,7 +141,7 @@ def manual_changes(prev: dict, got: dict, ours: dict, now: datetime) -> tuple[li
     return changed, wait, confirmed
 
 
-async def refresh_bids(d, shop: str, av: AvitoClient) -> int:
+async def refresh_bids(d, shop: str, av: AvitoClient, *, notify: bool = True) -> int:
     async with lock(shop):
         prev = {r["item_id"]: (r["mode"], r["bid_penny"]) for r in await d.fetch(
             "SELECT item_id, mode, bid_penny FROM panel.avito_bids WHERE shop=$1", shop)}
@@ -142,7 +177,8 @@ async def refresh_bids(d, shop: str, av: AvitoClient) -> int:
             "INSERT INTO panel.avito_bids_log (item_id, day, mode, bid_penny) VALUES ($1,$2,$3,$4) "
             "ON CONFLICT (item_id, day) DO UPDATE SET mode=EXCLUDED.mode, bid_penny=EXCLUDED.bid_penny",
             [(item, today, mode, bid) for item, _, mode, bid in rows])
-    await alert_changes(d, shop)
+    if notify:
+        await alert_changes(d, shop)
     return len(rows)
 
 
@@ -170,12 +206,14 @@ def alert_text(shop: str, rows: list[dict], managed: int) -> str:
 
 
 async def alert_changes(d, shop: str) -> None:
-    """Алерт о ручных сменах всем, у кого включены алерты; не ушёл — повторим при следующей сверке."""
+    """Совместимый вызов сверки ставок; уведомления VK отключены отдельно от учёта смен."""
     async with _sending.setdefault(shop, asyncio.Lock()):
         await _alert_changes(d, shop)
 
 
 async def _alert_changes(d, shop: str) -> None:
+    if not VK_ALERTS_ENABLED:
+        return  # Не помечаем неотправленные уведомления доставленными и не меняем подписки.
     rows = [dict(r) for r in await d.fetch(
         "SELECT c.*, a.title FROM panel.bid_changes c LEFT JOIN panel.avito_ads a USING (item_id) "
         "WHERE c.shop=$1 AND NOT c.alerted AND c.at > now() - interval '1 day' ORDER BY c.id", shop)]
@@ -200,15 +238,12 @@ async def refresh_rec(d, shop: str, av: AvitoClient, pause: float = REC_PAUSE) -
     n = 0
     for item in ids:
         try:
-            rec, lo, hi = parse_rec(await av._req("GET", f"/cpxpromo/1/getBids/{item}"))
+            values = await read_rec_once(av, item)
         except Exception as e:
             log.warning("Avito %s: рекомендованная ставка %s — %s", shop, item, e)
             await asyncio.sleep(60)
             continue
-        await d.execute(
-            "INSERT INTO panel.avito_bids (item_id, shop, mode, rec_penny, min_penny, max_penny, rec_at) "
-            "VALUES ($1,$2,'none',$3,$4,$5,now()) ON CONFLICT (item_id) DO UPDATE SET rec_penny=EXCLUDED.rec_penny, "
-            "min_penny=EXCLUDED.min_penny, max_penny=EXCLUDED.max_penny, rec_at=now()", item, shop, rec, lo, hi)
+        await save_rec(d, shop, item, values)
         n += 1
         await asyncio.sleep(pause)
     return n

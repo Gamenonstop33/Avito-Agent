@@ -246,6 +246,13 @@ const BID_MODE_HINT = {
 };
 const BID_ACT = { up: ["▲ поднять", "v-good"], down: ["▼ снизить", "v-bad"], keep: ["= оставить", "muted"], skip: ["не трогаем", "muted"] };
 
+function bidActorLabel(value) {
+  const actor = String(value || "").trim();
+  // Keep the stored audit actor unchanged; show service identities as a readable label.
+  return /^(?:codex|chatgpt|openai|user-authorized|system|service|migration|script|automation)(?:[:/_ -]|$)/i.test(actor)
+    ? "служебное обновление" : actor;
+}
+
 async function saveBidder(shop, cfg, reload, msg) {
   try { await api("/api/bidder/config", { method: "PUT", body: { shop, cfg } }); toast(msg || "Сохранено"); reload(); }
   catch (e) { toast(e.message); }
@@ -254,85 +261,128 @@ async function saveBidder(shop, cfg, reload, msg) {
 function bidderTab(d, reload) {
   const live = d.shops.some((s) => s.live);
   const banner = h("section", { class: "card note-card" }, h("h3", {}, "Биддер — управление ставками"),
-    h("p", {}, "Ставка — сколько платим Avito за один просмотр объявления. Биддер держит её не дороже предела, при котором с продажи остаётся желаемая прибыль, ",
-      "поднимает в часы спроса и снижает, когда не покупают. Правила — по документу «Управление ставками Avito — предложение»."),
+    h("p", {}, "Ставка — цена просмотра объявления. Биддер работает в обоих магазинах по одним правилам (по вводным Макса, 11.12)."),
+    h("ul", { class: "small" },
+      h("li", {}, h("b", {}, "Какие объявления ведёт. "), "В каждом магазине — 5 лучших по продажам за 30 дней и те, что «стрельнули» (2+ продажи за неделю и заметно больше обычного). Главное объявление магазина не трогает. Остальные стоят на своей ставке."),
+      h("li", {}, h("b", {}, "От какой ставки считает. "), "У каждого объявления есть рабочая ставка — та, что стояла при запуске. Поменяли ставку руками — она становится новой рабочей, и сутки биддер объявление не трогает."),
+      h("li", {}, h("b", {}, "Как понимает спрос. "), "После каждого полного обхода выдачи (раз в 15 минут): сколько объявлений INFINITY и RemyPlays в топ-8 Москвы (3+ у одного — высокий, оба ушли — низкий), сколько просмотров набирает топ-30 против тех же часов прошлой недели, и смотрят ли наш магазин так же, как рынок."),
+      h("li", {}, h("b", {}, "Когда поднимает — на 1 ₽ за обход. "), "Высокий спрос; утро (по умолчанию 5–9) — топ с ночи пустой, туда дешевле встать; наш магазин смотрят меньше рынка; объявление «стрельнуло». Не выше рабочей +30% и не выше предела, после которого продажа в минус."),
+      h("li", {}, h("b", {}, "Тестовое объявление. "), "Одно на магазин, с трастом Avito: лучшее по продажам после главного. Когда топ полупустой (утро или крупные ушли) — тянем к топ-4 выше обычного потолка, до предела по прибыли, но не больше рабочей ×2. Смотрят, но не пишут — возвращаем к рабочей."),
+      h("li", {}, h("b", {}, "Когда снижает — на 1 ₽ за обход. "), "Низкий спрос и ночь (по умолчанию 1–5). Не ниже рабочей −20%. Спрос обычный — возвращает к рабочей."),
+      h("li", {}, h("b", {}, "Когда не поднимает. "), "Объявление уже в топ-4 Москвы; сегодня 15+ просмотров и ни одного сообщения; ставка на пределе по прибыли; при высоком спросе наш магазин и так смотрят больше рынка."),
+      h("li", {}, h("b", {}, "Когда ничего не делает. "), "На рекламном счёте меньше порога; нет свежего полного обхода (например ночью); нет продаж — само по себе ставку не снижает.")),
     h("p", {}, live ? h("b", { class: "v-good" }, "Запись ставок в Avito включена на сервере.")
-      : h("b", {}, "Запись ставок в Avito выключена на сервере: даже в режиме «Работает» биддер только считает. Включает разработчик.")));
+      : h("b", {}, "Запись ставок в Avito выключена на сервере: даже в режиме «Работает» биддер только считает. Для включения обратитесь к администратору.")));
   return [banner, ...d.shops.map((s) => bidderShop(s, reload)), bidderLog(d.log, d.shops.length === 1 ? d.shops[0].shop : "")];
 }
 
 function bidderShop(s, reload) {
   const c = s.cfg, x = s.ctx, n = s.counts;
+  const market = c.strategy === "market_test", protection = x.protection || {};
   const pilot = new Set(c.pilot || []), push = new Set(c.push || []), exclude = new Set(c.exclude || []);
+  const protectedIds = new Set(market ? (protection.ids || []).map(Number) : []);
   const low = c.style === "low", all = c.scope === "all";
   // ведёт ли биддер объявление: в режиме «все» — не снята галочка, в режиме «только тестовые» — отмечено тестовым
-  const on = (id) => !exclude.has(id) && (all || pilot.has(id));
-  const led = (i) => on(i.item_id) && (i.action !== "skip" || i.rule);
+  const on = (id) => !protectedIds.has(id) && !exclude.has(id) && (all || pilot.has(id));
+  const led = (i) => on(i.item_id) && (!market || protection.ready === true) && (i.action !== "skip" || i.rule);
+  const core = (i) => market && !!(i.extra && i.extra.core);   // ведёт биддер: топ-5 по продажам, «стрельнуло»
+  const marketPercent = (key) => +((c[key] ?? 0.15) * 100).toFixed(4);
+  const modeHint = market ? {
+    off: "Биддер выключен. Ниже — расчёт по запросу; ставки не меняются.",
+    advise: "После каждого полного обхода выдачи показывает решения без записи в Avito.",
+    auto: "После каждого полного обхода выдачи (раз в 15 минут) двигает ведомые ставки на 1 ₽ по правилам выше. Ручную смену ставки не перезаписывает сутки.",
+  } : BID_MODE_HINT;
   const modes = h("div", { class: "seg" }, BID_MODES.map(([v, l]) => h("button", { class: v === c.mode ? "on" : "", type: "button",
     onclick: () => {
       if (v === c.mode) return;
-      if (c.mode === "auto" && !confirm("Биддер остановится, ставки останутся такими, как сейчас (ночью — минимальные). Чтобы вернуть прежние, нажмите внизу «Вернуть ставки, как были до биддера». Остановить?")) return;
+      if (c.mode === "auto" && !confirm("Биддер остановится, ставки останутся такими, как сейчас. Чтобы вернуть прежние, нажмите внизу «Вернуть ставки, как были до биддера». Остановить?")) return;
       saveBidder(s.shop, { mode: v }, reload, `Режим: ${l}`);
     } }, l)));
-  const scopes = h("div", { class: "seg" }, BID_SCOPES.map(([v, l]) => h("button", { class: v === c.scope ? "on" : "", type: "button",
-    onclick: () => { if (v !== c.scope) saveBidder(s.shop, { scope: v }, reload, `Ведёт: ${l}`); } }, l)));
-  const saved = s.saved ? `изменено ${full(s.saved.updated_at)}${s.saved.updated_by ? ", " + s.saved.updated_by : ""}` : "настройки по умолчанию";
+  const scopeOptions = market ? [["all", "Все, кроме исключённых и лидеров"], ["pilot", "Только выбранные для теста"]] : BID_SCOPES;
+  const scopes = h("div", { class: "seg" }, scopeOptions.map(([v, l]) => h("button", { class: v === c.scope ? "on" : "", type: "button",
+    onclick: () => { if (v !== c.scope) saveBidder(s.shop, { scope: v }, reload, `${market ? "Участники" : "Ведёт"}: ${l}`); } }, l)));
+  const actor = bidActorLabel(s.saved?.updated_by);
+  const saved = s.saved ? `изменено ${full(s.saved.updated_at)}${actor ? ", " + actor : ""}` : "настройки по умолчанию";
 
   // настройки
   const field = (name, label, value, attrs = {}) => h("label", {}, label, h("input", { type: "number", name, value: value ?? "", ...attrs }));
   const form = h("form", { class: "form-row bid-form", onsubmit: (e) => {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(form));
-    const cfg = { profit_per_sale: f.profit_per_sale, daily_budget: f.daily_budget || null, min_bid: f.min_bid || null,
-      max_bid: f.max_bid || null, step: (+f.step || 15) / 100, hold_minutes: f.hold_minutes,
-      up: !!f.up, down: !!f.down, day_up: (+f.day_up || 30) / 100, cash_min: f.cash_min || 0 };
-    if (c.style === "top") {
+    const cfg = {};
+    // Hidden legacy controls are absent from this form and must not overwrite saved settings.
+    for (const key of ["profit_per_sale", "cash_min", "hold_minutes", "anchor_sales", "pilot_profit", "ramp_hours",
+      "market_step_rub", "market_hold_minutes", "market_day_floor_rub"]) if (Object.hasOwn(f, key)) cfg[key] = f[key];
+    for (const key of ["daily_budget", "min_bid", "max_bid"]) if (Object.hasOwn(f, key)) cfg[key] = f[key] || null;
+    for (const key of ["step", "day_up", "low_share", "pilot_step", "market_step", "market_day_up", "market_day_down"])
+      if (Object.hasOwn(f, key)) cfg[key] = +f[key] / 100;
+    for (const key of ["up", "down"]) if (form.elements.namedItem(key)) cfg[key] = form.elements.namedItem(key).checked;
+    if (Object.hasOwn(f, "night_from") && Object.hasOwn(f, "night_to")) {
       cfg.night = f.night_from !== "" && f.night_to !== "" ? [+f.night_from, +f.night_to] : null;
-      cfg.ramp_hours = f.ramp_hours;
-    } else cfg.low_share = (+f.low_share || 60) / 100;
-    Object.assign(cfg, { anchor_sales: f.anchor_sales, pilot_profit: f.pilot_profit, pilot_step: (+f.pilot_step || 5) / 100,
-      pilot_hold_minutes: Math.round((+f.pilot_hold_h || 6) * 60) });
+    }
+    if (Object.hasOwn(f, "pilot_hold_h")) cfg.pilot_hold_minutes = Math.round(+f.pilot_hold_h * 60);
     saveBidder(s.shop, cfg, reload);
   } },
     field("profit_per_sale", "Прибыль с продажи, ₽", c.profit_per_sale, { min: 0, max: 5000, step: 10 }),
     field("daily_budget", "Бюджет в день, ₽", c.daily_budget, { min: 100, step: 100, placeholder: "без лимита" }),
     field("min_bid", "Ставка от, ₽", c.min_bid, { min: 1, placeholder: "мин. Avito" }),
     field("max_bid", "Ставка до, ₽", c.max_bid, { min: 1, placeholder: "макс. Avito" }),
-    c.style === "top" ? [field("night_from", "Ночь с, ч", c.night ? c.night[0] : "", { min: 0, max: 23, placeholder: "нет" }),
-      field("night_to", "до, ч", c.night ? c.night[1] : "", { min: 0, max: 23, placeholder: "нет" })]
-      : field("low_share", "Не выше, % предела", Math.round(c.low_share * 100), { min: 10, max: 100 }),
-    field("anchor_sales", "Опорное: продаж за 30 дн. от", c.anchor_sales, { min: 3, max: 500 }),
-    c.style === "top" ? field("ramp_hours", "Плавно до ночи и утра, ч", c.ramp_hours, { min: 0, max: 4 }) : null,
-    field("pilot_profit", "Тест: прибыль с продажи, ₽", c.pilot_profit, { min: 0, max: 5000, step: 10 }),
-    field("pilot_step", "Тест: шаг вниз, %", Math.round(c.pilot_step * 100), { min: 1, max: 30 }),
-    field("pilot_hold_h", "Тест: вниз не чаще, ч", c.pilot_hold_minutes / 60, { min: 1, max: 24 }),
-    field("step", "Шаг, %", Math.round(c.step * 100), { min: 5, max: 50 }),
-    field("hold_minutes", "Не чаще, мин", c.hold_minutes, { min: 30, max: 1440, step: 10 }),
-    field("day_up", "За сутки вверх не больше, %", Math.round(c.day_up * 100), { min: 5, max: 200 }),
-    field("cash_min", "Аванс меньше, ₽ — не снижаем", c.cash_min, { min: 0, step: 50 }),
+    ...(market ? [
+      field("market_day_up", "Выше рабочей ставки не больше, %", marketPercent("market_day_up"), { min: 1, max: 100, step: "any", required: true }),
+      field("market_day_down", "Ниже рабочей ставки не больше, %", marketPercent("market_day_down"), { min: 1, max: 50, step: "any", required: true }),
+      field("night_from", "Ночь с, ч", c.night ? c.night[0] : "", { min: 0, max: 23, placeholder: "нет" }),
+      field("night_to", "до, ч", c.night ? c.night[1] : "", { min: 0, max: 23, placeholder: "нет" }),
+    ] : [
+      ...(c.style === "top" ? [field("night_from", "Ночь с, ч", c.night ? c.night[0] : "", { min: 0, max: 23, placeholder: "нет" }),
+        field("night_to", "до, ч", c.night ? c.night[1] : "", { min: 0, max: 23, placeholder: "нет" })]
+        : [field("low_share", "Не выше, % предела", Math.round(c.low_share * 100), { min: 10, max: 100 })]),
+      field("anchor_sales", "Опорное: продаж за 30 дн. от", c.anchor_sales, { min: 3, max: 500 }),
+      c.style === "top" ? field("ramp_hours", "Плавно до ночи и утра, ч", c.ramp_hours, { min: 0, max: 4 }) : null,
+      field("pilot_profit", "Тест: прибыль с продажи, ₽", c.pilot_profit, { min: 0, max: 5000, step: 10 }),
+      field("pilot_step", "Тест: шаг вниз, %", Math.round(c.pilot_step * 100), { min: 1, max: 30 }),
+      field("pilot_hold_h", "Тест: вниз не чаще, ч", c.pilot_hold_minutes / 60, { min: 1, max: 24 }),
+      field("step", "Шаг, %", Math.round(c.step * 100), { min: 5, max: 50 }),
+      field("hold_minutes", "Не чаще, мин", c.hold_minutes, { min: 30, max: 1440, step: 10 }),
+      field("day_up", "За сутки вверх не больше, %", Math.round(c.day_up * 100), { min: 5, max: 200 }),
+    ]),
+    field("cash_min", market ? "Аванс меньше, ₽ — держим ставки" : "Аванс меньше, ₽ — не снижаем", c.cash_min, { min: 0, step: 50 }),
     h("label", { class: "check" }, h("input", { type: "checkbox", name: "up", checked: c.up }), "Поднимать"),
     h("label", { class: "check" }, h("input", { type: "checkbox", name: "down", checked: c.down }), "Снижать"),
     h("button", { class: "btn primary", type: "submit" }, "Сохранить"));
 
   const facts = h("div", { class: "bid-facts" },
-    h("span", {}, `Сейчас ${new Date(x.now).toLocaleTimeString("ru-RU", { ...MSK, hour: "2-digit", minute: "2-digit" })} МСК, спрос в этот и ближайшие часы — ${x.demand.toFixed(1)} от среднего${x.peak ? ", пик года" : ""}`),
-    h("span", {}, `Продаж за ${c.alive_hours} ч: ${x.alive} · потрачено сегодня: ${x.spent_today == null ? "нет замеров" : rub(x.spent_today)}`),
+    h("span", {}, `Сейчас ${new Date(x.now).toLocaleTimeString("ru-RU", { ...MSK, hour: "2-digit", minute: "2-digit" })} МСК` + (market ? " · решения после каждого полного обхода выдачи"
+      : `, спрос в этот и ближайшие часы — ${x.demand.toFixed(1)} от среднего${x.peak ? ", пик года" : ""}`)),
+    market ? h("span", {}, `Коридор от рабочей ставки: +${marketPercent("market_day_up")}% / −${marketPercent("market_day_down")}%, шаг 1 ₽ за обход, целые рубли. Ночь: ${c.night ? c.night[0] + "–" + c.night[1] : "нет"}.`) : null,
+    market ? h("span", { class: protection.ready === true ? "v-good" : "v-bad" }, protection.ready === true
+      ? `Защищённые лидеры по просмотрам (${protection.period === "today" ? "сегодня" : "7 полных дней"}): ${[...protectedIds].map((id) => "№ " + id).join(", ") || "не определены"}. Ставки этих объявлений не меняются.`
+      : `Защита лидера не подтверждена — ставки магазина не меняются. ${protection.reason || "Нет свежих данных."}`) : null,
+    market ? h("span", {}, (() => {
+      const dm = x.market_demand || {}, sh = x.market_share || {};
+      const lvl = { high: "высокий", normal: "обычный", low: "низкий" }[dm.level];
+      return dm.ready ? `Спрос рынка: ${lvl || "—"}${dm.why ? " (" + dm.why + ")" : ""}${sh.why ? " · наш магазин: " + sh.why : ""}`
+        : `Спрос рынка не определён: ${dm.reason || "нет свежего полного обхода"} — ставки держим`;
+    })()) : null,
+    h("span", {}, (market ? "" : `Продаж за ${c.alive_hours} ч: ${x.alive} · `) + `Потрачено сегодня: ${x.spent_today == null ? "нет замеров" : rub(x.spent_today)}`),
     h("span", {}, `С продажи до рекламы остаётся ${rub(x.shop_margin)} (чистыми: закупка на весь срок, игры и личные — по закупке), покупают ${pct(x.shop_conv, 2)} просмотревших`),
     x.kind_margin && (x.kind_margin.sub != null || x.kind_margin.game != null) ? h("span", {}, `Подписки: ${x.kind_margin.sub != null ? rub(x.kind_margin.sub) : "—"} с продажи · игры: ${x.kind_margin.game != null ? rub(x.kind_margin.game) : "—"}`) : null,
-    h("span", {}, `Рекламный счёт: ${x.cash == null ? "нет замера" : rub(x.cash)}${x.cash != null && x.cash < c.cash_min ? " — аванса нет, ставки не снижаем" : ""}`),
-    x.views_base ? h("span", {}, `Просмотров магазина в день: ${Math.round(x.views_now)} за 2 дня против ${Math.round(x.views_base)} неделей раньше (${x.views_now >= x.views_base ? "+" : "−"}${Math.abs(Math.round((x.views_now / x.views_base - 1) * 100))}%) — ${x.views_now < x.views_base * 0.7 ? "спрос упал" : "спрос на месте"}`) : null);
+    h("span", {}, `Рекламный счёт: ${x.cash == null ? "нет замера" : rub(x.cash)}${x.cash != null && x.cash < c.cash_min ? (market ? " — остаток ниже порога, ставки сохраняем" : " — аванса нет, ставки не снижаем") : ""}`),
+    !market && x.views_base ? h("span", {}, `Просмотров магазина в день: ${Math.round(x.views_now)} за 2 дня против ${Math.round(x.views_base)} неделей раньше (${x.views_now >= x.views_base ? "+" : "−"}${Math.abs(Math.round((x.views_now / x.views_base - 1) * 100))}%) — ${x.views_now < x.views_base * 0.7 ? "спрос упал" : "спрос на месте"}`) : null);
   const sum = h("div", { class: "bid-sum" },
     h("span", { class: "v-good" }, `поднять ${n.up}`), h("span", { class: "v-bad" }, `снизить ${n.down}`),
     h("span", {}, `оставить ${n.keep}`), h("span", { class: "muted" }, `не трогаем ${n.skip} (без продвижения, автостратегия, без галочки или меняли вручную)`),
-    h("span", {}, "расход в сутки при тех же просмотрах: ", h("b", { class: s.spend_delta_day <= 0 ? "v-good" : "v-bad" }, (s.spend_delta_day > 0 ? "+" : "") + rub(s.spend_delta_day))),
-    h("span", {}, h("b", {}, `ведёт биддер: ${s.items.filter(led).length}`), ` · без галочки: ${exclude.size} · тестовых: ${pilot.size}`),
-    h("span", {}, `опорных: ${s.items.filter((i) => i.anchor).length}`));
+    h("span", {}, "изменение расхода в сутки при тех же просмотрах: ", h("b", { class: s.spend_delta_day <= 0 ? "v-good" : "v-bad" }, (s.spend_delta_day > 0 ? "+" : "") + rub(s.spend_delta_day))),
+    h("span", {}, h("b", {}, market ? `ведёт биддер: ${s.items.filter(core).length} (топ-${c.market_top_n || 5} по продажам и «стрельнуло»)` : `ведёт биддер: ${s.items.filter(led).length}`), ` · исключено вручную: ${exclude.size}`,
+      market ? ` · защищённых лидеров: ${protectedIds.size}` : ` · тестовых: ${pilot.size}`),
+    !market ? h("span", {}, `опорных: ${s.items.filter((i) => i.anchor).length}`) : null);
 
   const togglePilot = (id, on) => {
+    if (protectedIds.has(id)) return;
     on ? pilot.add(id) : pilot.delete(id);
     saveBidder(s.shop, { pilot: [...pilot] }, reload, on ? "Добавлено в тест: ведём к безубытку" : "Убрано из теста");
   };
   const toggleExclude = (id, off) => {
+    if (protectedIds.has(id)) return;
     off ? exclude.add(id) : exclude.delete(id);
     saveBidder(s.shop, { exclude: [...exclude] }, reload, off ? "Галочка снята: биддер это объявление не трогает" : "Биддер ведёт это объявление");
   };
@@ -340,25 +390,53 @@ function bidderShop(s, reload) {
     on ? push.add(id) : push.delete(id);
     saveBidder(s.shop, { push: [...push] }, reload, on ? "Поднимаем в выдаче — до предела" : "Обычная ставка магазина");
   };
-  const rows = s.items.filter((i) => i.action !== "skip" || i.rule);
+  const toggleMarketItem = (id, enabled) => {
+    if (protectedIds.has(id)) return;
+    if (all) enabled ? exclude.delete(id) : exclude.add(id);
+    else {
+      enabled ? pilot.add(id) : pilot.delete(id);
+      if (enabled) exclude.delete(id);
+    }
+    saveBidder(s.shop, { exclude: [...exclude], ...(!all ? { pilot: [...pilot] } : {}) }, reload,
+      enabled ? "Вернули в отбор по продажам" : "Исключено — его место в топ-5 займёт следующее по продажам");
+  };
+  // ведомые биддером (топ-5 по продажам, «стрельнуло», тестовое) — наверху таблицы
+  const rank = (i) => core(i) ? (i.extra.test ? 0 : 1) : protectedIds.has(i.item_id) ? 2 : 3;
+  const rows = s.items.filter((i) => i.action !== "skip" || i.rule || protectedIds.has(i.item_id))
+    .map((i, n) => [i, n]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(([i]) => i);
   const r = (label, val) => ({ label, val, cls: "r" });
-  const columns = [{ label: "Ведёт биддер", val: (i) => +on(i.item_id) }, { label: "Тест: в безубыток", val: (i) => +pilot.has(i.item_id) },
-    ...(low ? [{ label: "Поднимать в выдаче", val: (i) => +push.has(i.item_id) }] : []), { label: "Объявление", val: (i) => i.title || `№ ${i.item_id}` },
+  const columns = [{ label: "Ведёт биддер", val: (i) => market ? +core(i) : +on(i.item_id) },
+    ...(!market ? [{ label: "Тест: в безубыток", val: (i) => +pilot.has(i.item_id) }] : []),
+    ...(!market && low ? [{ label: "Поднимать в выдаче", val: (i) => +push.has(i.item_id) }] : []), { label: "Объявление", val: (i) => i.title || `№ ${i.item_id}` },
     r("Сейчас", (i) => i.bid), r("Биддер поставит", (i) => i.new_bid), r("Решение", (i) => ({ up: 3, keep: 2, down: 1, skip: 0 })[i.action]),
-    r("Предел за просмотр", (i) => i.lim), r("Avito советует", (i) => i.rec), r("За 14 дн.: просмотров / продаж", (i) => i.views), { label: "Почему", val: (i) => i.reason }];
+    r("Предел за просмотр", (i) => i.lim), r("Avito советует", (i) => i.rec), r(`За ${c.window_days || 14} дн.: просмотров / продаж`, (i) => i.views), { label: "Почему", val: (i) => i.reason }];
   const table = rows.length ? flatTable({ id: "bid:" + s.shop, cls: "bid-tbl", items: rows, columns,
     row: (i) => h("tr", {},
-      h("td", {}, h("input", { type: "checkbox", checked: on(i.item_id),
-        title: "галочка стоит — биддер сам меняет ставку; снята — не трогает",
-        onchange: (e) => all || exclude.has(i.item_id) ? toggleExclude(i.item_id, !e.target.checked) : togglePilot(i.item_id, e.target.checked) })),
-      h("td", {}, h("input", { type: "checkbox", checked: pilot.has(i.item_id), title: "цель — безубыток: вниз медленно и со стопом, если падают просмотры",
-        onchange: (e) => togglePilot(i.item_id, e.target.checked) })),
-      low ? h("td", {}, h("input", { type: "checkbox", checked: push.has(i.item_id),
+      h("td", {}, h("input", { type: "checkbox",
+        // рыночная стратегия: галочка — ведёт ли биддер сейчас (топ-5 по продажам и «стрельнуло»); снять — исключить
+        checked: market ? core(i) : on(i.item_id),
+        disabled: protectedIds.has(i.item_id) || (market && !core(i) && !exclude.has(i.item_id)),
+        title: protectedIds.has(i.item_id) ? "Главное объявление магазина — биддер его не трогает"
+          : market ? (core(i) ? "Ведёт биддер. Снять — исключить, его место займёт следующее по продажам"
+            : exclude.has(i.item_id) ? "Исключено вручную. Поставить — вернуть в отбор по продажам"
+            : `Не в топ-${c.market_top_n || 5} по продажам и не «стрельнуло» — биддер не ведёт, ставка стоит на рабочей`)
+          : "галочка стоит — биддер сам меняет ставку; снята — не трогает",
+        onchange: (e) => market ? toggleMarketItem(i.item_id, e.target.checked)
+          : all || exclude.has(i.item_id) ? toggleExclude(i.item_id, !e.target.checked) : togglePilot(i.item_id, e.target.checked) })),
+      !market ? h("td", {}, h("input", { type: "checkbox", checked: pilot.has(i.item_id), title: "цель — безубыток: вниз медленно и со стопом, если падают просмотры",
+        onchange: (e) => togglePilot(i.item_id, e.target.checked) })) : null,
+      !market && low ? h("td", {}, h("input", { type: "checkbox", checked: push.has(i.item_id),
         title: "ставка до предела, а не до доли предела магазина — чтобы подняться в выдаче",
         onchange: (e) => togglePush(i.item_id, e.target.checked) })) : null,
       h("td", { class: "wrap bid-title" }, h("a", { href: `https://www.avito.ru/${i.item_id}`, target: "_blank", rel: "noopener noreferrer" }, i.title || `№ ${i.item_id}`),
-        i.anchor ? h("div", { class: "small v-good" }, `★ опорное: ${i.sales30} продаж за 30 дн.`)
-          : i.sales30 === 0 ? h("div", { class: "small muted" }, "испытательный срок: продаж ещё не было") : null,
+        protectedIds.has(i.item_id) ? h("div", { class: "small v-good" }, "Главное объявление — ставку не меняем") : null,
+        core(i) ? h("div", { class: "small b " + (i.extra.test ? "v-bad" : "v-good") },
+          `● ведём: ${i.extra.core_why || "топ по продажам"}`
+          + (i.extra.working ? ` · рабочая ${bidFmt(i.extra.working)}` : "")
+          + (i.extra.low_cap && i.extra.up_cap ? `, коридор ${bidFmt(i.extra.low_cap)}–${bidFmt(i.extra.up_cap)}` : "")) : null,
+        market && !core(i) && i.extra && i.extra.working ? h("div", { class: "small muted" }, `не ведём · стоит на рабочей ${bidFmt(i.extra.working)}`) : null,
+        !market && i.anchor ? h("div", { class: "small v-good" }, `★ опорное: ${i.sales30} продаж за 30 дн.`)
+          : !market && i.sales30 === 0 ? h("div", { class: "small muted" }, "испытательный срок: продаж ещё не было") : null,
         h("button", { class: "ghost small", type: "button", onclick: () => openBidHistory(i.item_id) }, "история ставки")),
       h("td", { class: "r" }, bidFmt(i.bid)), h("td", { class: "r b" }, bidFmt(i.new_bid)),
       h("td", { class: "r " + BID_ACT[i.action][1] }, BID_ACT[i.action][0]),
@@ -376,9 +454,10 @@ function bidderShop(s, reload) {
 
   return h("section", { class: "card" },
     h("div", { class: "bid-head" }, h("h3", {}, s.shop), modes, h("span", { class: "muted small" }, saved)),
-    h("p", { class: "small muted" }, BID_MODE_HINT[c.mode] || ""),
-    h("div", { class: "bid-scope" }, h("span", { class: "small muted" }, "Кого ведёт:"), scopes),
-    h("details", { class: "bid-set" }, h("summary", {}, c.style === "top" ? "Настройки · магазин «в топе»: ночью не работает, вечером и утром — плавно" : "Настройки · магазин «ниже»: круглосуточно, низкие ставки"), form),
+    h("p", { class: "small muted" }, (market ? "Стратегия: по спросу рынка. " : "Стратегия: прежние правила. ") + (modeHint[c.mode] || "")),
+    h("div", { class: "bid-scope" }, h("span", { class: "small muted" }, market ? "Участники теста:" : "Кого ведёт:"), scopes),
+    h("details", { class: "bid-set" }, h("summary", {}, market ? "Настройки биддера"
+      : c.style === "top" ? "Настройки · магазин «в топе»: ночью не работает, вечером и утром — плавно" : "Настройки · магазин «ниже»: круглосуточно, низкие ставки"), form),
     facts, sum, table, h("div", { class: "bid-actions" }, back));
 }
 

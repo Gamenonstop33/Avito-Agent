@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from services.mailin.main import DOMAIN, SCHEMA as MAIL_SCHEMA
-from services.panel import accounts, ads, ai, analytics, auth, bidder, bids, market, mirror, replacements
+from services.panel import accounts, ads, ai, analytics, auth, bidder, bids, market, market_rounds, mirror, replacements
 from services.panel.deps import any_user, db, user
 from shared.db import connect
 
@@ -41,6 +41,7 @@ async def lifespan(app: FastAPI):
     tasks += [asyncio.create_task(bids.bids_loop(app.state.db, shop, prefix)) for shop, _, _, prefix in analytics.SHOPS]
     # биддер: по умолчанию режим 'off' — ничего не делает (bidder.py)
     tasks.append(asyncio.create_task(bidder.bidder_loop(app.state.db)))
+    tasks.append(asyncio.create_task(market_rounds.dispatch_loop(app.state.db)))
     # копия кабинета «только просмотр» в бакете Яндекса: без MIRROR_* в .env — ничего не делает (mirror.py)
     tasks.append(asyncio.create_task(mirror.mirror_loop(app.state.db)))
     # выдача Avito со своего парсера на VPS (08.12): снимков нет 45 мин — админам (market.py)

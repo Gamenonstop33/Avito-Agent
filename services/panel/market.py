@@ -1,35 +1,51 @@
-"""Выдача Avito (08.12, Леонид: «делаем на своём парсере»; запросы, города, конкуренты — Макс 07.12).
+"""Данные HTTP-парсера Avito с отдельного VPS (scripts/market_parser/http_runner.py).
 
-Снимки собирает свой парсер на отдельном VPS (Chrome на виртуальном экране, scripts/market_parser/) и шлёт сюда:
-POST /api/market/* с заголовком X-Market-Token (MARKET_TOKEN в .env здесь и на VPS; пусто — приём выключен).
-Не с этого сервера: Avito видит не IP магазинов, а VPS; проверку (капчу) парсер не проходит — Avito закрыл IP дольше
-15 мин — шлёт status 'blocked' (здесь — сообщение админам), ждёт и пробует снова; снялся — 'ok'.
+Приём: POST /api/market/* с X-Market-Token; пустой MARKET_TOKEN выключает приём.
+Выдача: 10 целевых запросов × 6 городов, 60 групп за полный круг. Просмотры топ-30
+собираются один раз на уникальный item_id по всем группам. Overview показывает выбранный
+город и историю только TARGET_QUERIES; прежние снимки в базе сохраняются.
 
-Что лежит (схема market — общая для обоих магазинов, выдача одна):
- - serp / serp_items — снимок выдачи по запросу и городу: места, цены, «продвинуто», XL, продавец. Места до 50-го все,
-   дальше — только наши и конкурентов (листаем, пока не увидим оба магазина, не дальше 3 страниц). total — сколько
-   объявлений Avito нашёл по запросу;
- - views — просмотры объявлений топ-30 (всего / сегодня), время ответа, значки, закрыто ли объявление;
- - sellers — карточки продавцов: на Avito с, подписчики, рейтинг, отзывы, активных / завершённых;
- - reviews — отзывы конкурентов: день, по какому объявлению, оценка. Имён покупателей и текстов не храним — только
-   ключ отзыва (хэш, считает парсер), чтобы не задвоить.
-Средняя позиция за сутки / неделю / месяц и «объявление пропало из выдачи» считаются из serp_items."""
+Схема market общая для двух магазинов:
+ - serp / serp_items: позиции, продавцы, цены, метки «продвинуто» и XL. Первые 50 мест
+   сохраняются полностью, глубже — наши и конкуренты; обход ограничен тремя страницами.
+   serp.total — число результатов Avito, не частотность поискового запроса.
+ - views: публичные счётчики карточки «всего» и «сегодня», время ответа, значки, закрытие.
+   day в API — прямой today Avito с датой замера по Москве, не разность за 24 часа.
+ - sellers / reviews: профили и отзывы; имена покупателей и тексты отзывов не сохраняются.
+ - catalog_runs / catalog_items: отдельный ежедневный обход полного каталога семи
+   конкурентов с классификацией Xbox/PlayStation, уникальными ID, полнотой обхода и
+   покрытия счётчиков. Эти суммы не смешиваются с топ-30. Partial можно продолжить;
+   complete неизменяем, повтор идентичного снимка идемпотентен.
+
+Статусы HTTP-сборщика и отсутствие новых целевых снимков используются для уведомлений.
+"""
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
 from datetime import date, datetime, timedelta, timezone
+from typing import Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
 from services.panel.deps import db, user
+from services.panel import market_rounds
 from shared import alerts
 from shared.config import env
 
 log = logging.getLogger("panel.market")
+VK_ALERTS_ENABLED = False  # 10.12: состояния парсера остаются в панели и логах, без уведомлений VK.
 router = APIRouter(prefix="/api/market")
 STALE = timedelta(minutes=45)   # снимков выдачи нет дольше — парсер встал
+MSK = timezone(timedelta(hours=3))
+TARGET_QUERIES = [
+    "Xbox Game Pass Ultimate", "Xbox Game Pass", "Game Pass Ultimate", "Game Pass",
+    "Подписка Xbox Game Pass Ultimate", "Подписка Xbox Game Pass",
+    "Подписка Game Pass Ultimate", "Подписка Game Pass", "Подписка Xbox", "Xbox Ultimate",
+]
 
 SCHEMA = """
 CREATE SCHEMA IF NOT EXISTS market;
@@ -52,7 +68,27 @@ CREATE TABLE IF NOT EXISTS market.reviews (
     seller_url text NOT NULL, key text NOT NULL, day date NOT NULL, item_title text, score int,
     seen_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (seller_url, key));
 CREATE TABLE IF NOT EXISTS market.state (key text PRIMARY KEY, value text NOT NULL, at timestamptz NOT NULL);
+CREATE TABLE IF NOT EXISTS market.catalog_runs (
+    id bigserial PRIMARY KEY, run_id uuid NOT NULL, seller_url text NOT NULL,
+    started_at timestamptz NOT NULL, finished_at timestamptz NOT NULL,
+    status text NOT NULL CHECK (status IN ('complete', 'partial')),
+    catalog_complete boolean NOT NULL, classification_complete boolean NOT NULL, counters_complete boolean NOT NULL,
+    pages int NOT NULL, discovered_unique int NOT NULL, included_unique int NOT NULL,
+    excluded_unique int NOT NULL, ambiguous_unique int NOT NULL,
+    views_attempted int NOT NULL, views_succeeded int NOT NULL,
+    errors jsonb NOT NULL DEFAULT '[]', payload_hash text NOT NULL,
+    UNIQUE (run_id, seller_url));
+CREATE INDEX IF NOT EXISTS catalog_runs_latest ON market.catalog_runs (seller_url, finished_at DESC);
+CREATE TABLE IF NOT EXISTS market.catalog_items (
+    catalog_id bigint NOT NULL REFERENCES market.catalog_runs ON DELETE CASCADE,
+    item_id bigint NOT NULL, url text NOT NULL, title text NOT NULL, price int,
+    classification text NOT NULL CHECK (classification IN ('included', 'excluded', 'ambiguous')),
+    reason text NOT NULL, platforms text[] NOT NULL,
+    counter_status text NOT NULL CHECK (counter_status IN ('ok', 'failed', 'not_attempted')),
+    observed_at timestamptz, total int, today int, closed boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (catalog_id, item_id));
 """
+SCHEMA += market_rounds.SCHEMA
 
 
 def token(x_market_token: str = Header("")):
@@ -123,9 +159,95 @@ class Reviews(BaseModel):
     rows: list[Review] = Field(max_length=500)
 
 
+class CatalogItem(BaseModel):
+    item_id: int = Field(ge=1)
+    url: str = Field(max_length=2000, pattern=r"^https://www\.avito\.ru/")
+    title: str = Field(max_length=300)
+    price: int | None = Field(None, ge=0)
+    match: Literal["included", "excluded", "ambiguous"]
+    reason: str = Field(max_length=64, pattern=r"^[a-zA-Z0-9_]+$")
+    platform: list[Literal["xbox", "playstation"]] = Field(default_factory=list, max_length=2)
+    counter_status: Literal["ok", "failed", "not_attempted"]
+    observed_at: AwareDatetime | None = None
+    total: int | None = Field(None, ge=0, strict=True)
+    today: int | None = Field(None, ge=0, strict=True)
+    closed: bool = False
+
+
+class CatalogError(BaseModel):
+    code: str = Field(max_length=64, pattern=r"^[a-zA-Z0-9_]+$")
+    item_id: int | None = Field(None, ge=1)
+
+
+class Catalog(BaseModel):
+    run_id: UUID
+    seller_url: str = Field(max_length=200)
+    started_at: AwareDatetime
+    finished_at: AwareDatetime
+    status: Literal["complete", "partial"]
+    catalog_complete: bool
+    classification_complete: bool
+    counters_complete: bool
+    pages: int = Field(ge=0)
+    discovered_unique: int = Field(ge=0)
+    included_unique: int = Field(ge=0)
+    excluded_unique: int = Field(ge=0)
+    ambiguous_unique: int = Field(ge=0)
+    views_attempted: int = Field(ge=0)
+    views_succeeded: int = Field(ge=0)
+    rows: list[CatalogItem] = Field(max_length=20000)
+    errors: list[CatalogError] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def consistent_snapshot(self):
+        if self.seller_url not in RIVALS:
+            raise ValueError("seller is not in the configured rival catalog")
+        if self.finished_at < self.started_at:
+            raise ValueError("catalog finish precedes start")
+        if len({r.item_id for r in self.rows}) != len(self.rows):
+            raise ValueError("duplicate catalog item_id")
+        included = [r for r in self.rows if r.match == "included"]
+        expected = (len(self.rows), len(included), sum(r.match == "excluded" for r in self.rows),
+                    sum(r.match == "ambiguous" for r in self.rows))
+        if (self.discovered_unique, self.included_unique, self.excluded_unique, self.ambiguous_unique) != expected:
+            raise ValueError("catalog counts do not match unique rows")
+        if self.views_attempted != sum(r.counter_status != "not_attempted" for r in included):
+            raise ValueError("views_attempted does not match included rows")
+        if self.views_succeeded != sum(r.counter_status == "ok" for r in included):
+            raise ValueError("views_succeeded does not match included rows")
+        for row in self.rows:
+            if len(set(row.platform)) != len(row.platform) or (row.match == "included" and not row.platform):
+                raise ValueError("included platforms must be nonempty and unique")
+            if row.counter_status == "ok" and row.observed_at is None:
+                raise ValueError("successful counters need observed_at")
+            if row.observed_at and not self.started_at <= row.observed_at <= self.finished_at:
+                raise ValueError("counter observation is outside this catalog run")
+            if row.counter_status != "ok" and (row.total is not None or row.today is not None):
+                raise ValueError("unsuccessful counters cannot contain values")
+            if row.match != "included" and row.counter_status != "not_attempted":
+                raise ValueError("counter collection is scoped to included items")
+        if self.classification_complete and self.ambiguous_unique:
+            raise ValueError("ambiguous rows prevent complete classification")
+        if self.counters_complete and any(r.counter_status != "ok" or
+                (not r.closed and (r.total is None or r.today is None)) for r in included):
+            raise ValueError("complete counters require known values or confirmed closed status")
+        complete = self.catalog_complete and self.classification_complete and self.counters_complete
+        if (self.status == "complete") != complete:
+            raise ValueError("catalog status does not match completeness flags")
+        return self
+
+
 class Status(BaseModel):
     state: str = Field(pattern="^(ok|blocked|error)$")
     detail: str = Field("", max_length=500)
+    at: AwareDatetime | None = None
+    run_id: UUID | None = None
+    source: Literal["full", "catalog"] = "full"
+
+
+@router.post("/round-complete", dependencies=[Depends(token)])
+async def round_complete(body: market_rounds.CompleteRound, d=Depends(db)):
+    return await market_rounds.accept(body, d, CITY, TARGET_QUERIES)
 
 
 @router.post("/serp", dependencies=[Depends(token)])
@@ -156,6 +278,72 @@ async def views(v: Views, d=Depends(db)):
     return {"ok": True, "rows": len(r)}
 
 
+@router.post("/catalog", dependencies=[Depends(token)])
+async def catalog(snapshot: Catalog, d=Depends(db)):
+    """One seller snapshot: resumable partial, immutable complete; no top-30 mixing."""
+    payload = snapshot.model_dump(mode="json")
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    rows = json.dumps(payload["rows"], ensure_ascii=False)
+    result = await d.fetchrow("""
+        WITH saved AS (
+            INSERT INTO market.catalog_runs
+                (run_id, seller_url, started_at, finished_at, status, catalog_complete, classification_complete,
+                 counters_complete, pages, discovered_unique, included_unique, excluded_unique, ambiguous_unique,
+                 views_attempted, views_succeeded, errors, payload_hash)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17)
+            ON CONFLICT (run_id, seller_url) DO UPDATE SET
+                finished_at=EXCLUDED.finished_at, status=EXCLUDED.status,
+                catalog_complete=EXCLUDED.catalog_complete, classification_complete=EXCLUDED.classification_complete,
+                counters_complete=EXCLUDED.counters_complete, pages=EXCLUDED.pages,
+                discovered_unique=EXCLUDED.discovered_unique, included_unique=EXCLUDED.included_unique,
+                excluded_unique=EXCLUDED.excluded_unique, ambiguous_unique=EXCLUDED.ambiguous_unique,
+                views_attempted=EXCLUDED.views_attempted, views_succeeded=EXCLUDED.views_succeeded,
+                errors=EXCLUDED.errors, payload_hash=EXCLUDED.payload_hash
+            WHERE market.catalog_runs.status = 'partial'
+              AND market.catalog_runs.started_at = EXCLUDED.started_at
+              AND market.catalog_runs.finished_at <= EXCLUDED.finished_at
+            RETURNING id
+        ), removed AS (
+            DELETE FROM market.catalog_items i USING saved s
+            WHERE i.catalog_id = s.id AND NOT (i.item_id = ANY($19::bigint[])) RETURNING i.item_id
+        ), written AS (
+            INSERT INTO market.catalog_items
+                (catalog_id,item_id,url,title,price,classification,reason,platforms,counter_status,observed_at,total,today,closed)
+            SELECT s.id,r.item_id,r.url,r.title,r.price,r."match",r.reason,r.platform,r.counter_status,
+                   r.observed_at,r.total,r.today,r.closed
+            FROM saved s CROSS JOIN jsonb_to_recordset($18::jsonb) AS r(
+                item_id bigint,url text,title text,price int,"match" text,reason text,platform text[],
+                counter_status text,observed_at timestamptz,total int,today int,closed boolean)
+            ON CONFLICT (catalog_id,item_id) DO UPDATE SET
+                url=EXCLUDED.url,title=EXCLUDED.title,price=EXCLUDED.price,classification=EXCLUDED.classification,
+                reason=EXCLUDED.reason,platforms=EXCLUDED.platforms,counter_status=EXCLUDED.counter_status,
+                observed_at=EXCLUDED.observed_at,total=EXCLUDED.total,today=EXCLUDED.today,closed=EXCLUDED.closed
+            RETURNING item_id
+        )
+        SELECT (SELECT id FROM saved) AS saved_id, (SELECT count(*) FROM written) AS written,
+               (SELECT payload_hash FROM market.catalog_runs WHERE run_id=$1 AND seller_url=$2) AS previous_hash,
+               (SELECT started_at FROM market.catalog_runs WHERE run_id=$1 AND seller_url=$2) AS previous_started_at,
+               (SELECT finished_at FROM market.catalog_runs WHERE run_id=$1 AND seller_url=$2) AS previous_finished_at,
+               (SELECT status FROM market.catalog_runs WHERE run_id=$1 AND seller_url=$2) AS previous_status
+        """, snapshot.run_id, snapshot.seller_url, snapshot.started_at, snapshot.finished_at, snapshot.status,
+        snapshot.catalog_complete, snapshot.classification_complete, snapshot.counters_complete, snapshot.pages,
+        snapshot.discovered_unique, snapshot.included_unique, snapshot.excluded_unique, snapshot.ambiguous_unique,
+        snapshot.views_attempted, snapshot.views_succeeded, json.dumps(payload["errors"]), digest, rows,
+        [r.item_id for r in snapshot.rows])
+    if result["saved_id"] is None and result["previous_hash"] != digest:
+        # A crash can replay an older partial ahead of its already-stored successor
+        # in the spool. Acknowledge it without changing either header or item rows:
+        # both DML CTEs depend on the empty `saved` result in this branch.
+        if (snapshot.status == "partial" and result["previous_started_at"] == snapshot.started_at
+                and result["previous_finished_at"] is not None
+                and snapshot.finished_at < result["previous_finished_at"]):
+            return {"ok": True, "rows": 0, "status": result["previous_status"],
+                    "idempotent": False, "ignored_stale": True}
+        raise HTTPException(409, "catalog snapshot is complete or newer than this attempt")
+    return {"ok": True, "rows": len(snapshot.rows), "status": snapshot.status,
+            "idempotent": result["saved_id"] is None}
+
+
 @router.post("/sellers", dependencies=[Depends(token)])
 async def sellers(s: Sellers, d=Depends(db)):
     r = s.rows
@@ -184,12 +372,22 @@ async def reviews(v: Reviews, d=Depends(db)):
 
 @router.post("/status", dependencies=[Depends(token)])
 async def status(s: Status, d=Depends(db)):
-    """Парсер сообщает о себе. Админам — только смена состояния (встал / снова работает), не каждый вызов."""
-    prev = await d.fetchval("SELECT value FROM market.state WHERE key = 'collector'")
-    await d.execute("""INSERT INTO market.state (key, value, at) VALUES ('collector', $1, now())
-                       ON CONFLICT (key) DO UPDATE SET value = $1, at = now()""", s.state)
-    if s.state != (prev or "ok"):
-        await alerts.notify_admins(_status_text(s.state, s.detail))
+    """Сохраняем состояние парсера; уведомления VK отключены по настройке модуля."""
+    key = "catalog_collector" if s.source == "catalog" else "collector"
+    if s.at is None and s.source == "full" and s.state != "ok":
+        if await d.fetchval("SELECT EXISTS(SELECT 1 FROM market.full_rounds)"):
+            return {"ok": True, "ignored_unversioned": True}
+    observed_at = s.at or datetime.now(timezone.utc)
+    if observed_at > datetime.now(timezone.utc) + timedelta(minutes=5):
+        raise HTTPException(422, "Статус из будущего")
+    prev = await d.fetchval("SELECT value FROM market.state WHERE key=$1", key)
+    saved = await d.fetchval("""INSERT INTO market.state (key, value, at) VALUES ($1,$2,$3)
+                       ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value,at=EXCLUDED.at
+                       WHERE market.state.at<=EXCLUDED.at RETURNING value""", key, s.state, observed_at)
+    if saved is not None and s.state != (prev or "ok"):
+        log.info("%s", _status_text(s.state, s.detail))
+        if VK_ALERTS_ENABLED:
+            await alerts.notify_admins(_status_text(s.state, s.detail))
     return {"ok": True}
 
 
@@ -203,15 +401,19 @@ def _status_text(state: str, detail: str) -> str:
 
 async def stale_check(db, now: datetime | None = None) -> None:
     """Раз в 10 мин: снимки выдачи были за сутки, но последний старше STALE — парсер молча встал (VPS, сеть, токен).
-    Сообщаем один раз на перерыв; до первого снимка не шумим."""
+    Отмечаем в состоянии и логах один раз на перерыв; уведомления VK отключены."""
     now = now or datetime.now(timezone.utc)
-    last = await db.fetchval("SELECT max(at) FROM market.serp WHERE at > $1", now - timedelta(days=1))
+    last = await db.fetchval("SELECT max(at) FROM market.serp WHERE at > $1 AND query = ANY($2::text[])",
+                             now - timedelta(days=1), TARGET_QUERIES)
     flag = await db.fetchval("SELECT value FROM market.state WHERE key = 'stale'")
     stale = bool(last and now - last > STALE)
     if stale and flag != "1":
         msk = last.astimezone(timezone(timedelta(hours=3)))
-        await alerts.notify_admins(f"⚠️ Парсер выдачи: последний снимок {msk:%d.%m %H:%M} МСК, новых нет больше 45 мин — "
-                                   "проверить VPS парсера.")
+        text = (f"⚠️ Парсер выдачи: последний снимок {msk:%d.%m %H:%M} МСК, новых нет больше 45 мин — "
+                "проверить VPS парсера.")
+        log.warning("%s", text)
+        if VK_ALERTS_ENABLED:
+            await alerts.notify_admins(text)
     if stale != (flag == "1"):
         await db.execute("""INSERT INTO market.state (key, value, at) VALUES ('stale', $1, now())
                             ON CONFLICT (key) DO UPDATE SET value = $1, at = now()""", "1" if stale else "0")
@@ -238,30 +440,95 @@ CITY = {"moskva": "Москва", "sankt-peterburg": "Петербург", "ekat
 TOP = 30
 
 
+def _catalog_summary(snapshot, rows, now: datetime) -> dict:
+    result = dict(snapshot)
+    result.pop("payload_hash", None)
+    result.pop("id", None)
+    result["name"] = RIVALS[snapshot["seller_url"]]
+    total_rows = [r for r in rows if r["total"] is not None]
+    today_rows = [r for r in rows if r["today"] is not None]
+    today = now.astimezone(MSK).date()
+    current_rows = [r for r in today_rows if r["observed_at"] and r["observed_at"].astimezone(MSK).date() == today]
+    observations = [r["observed_at"] for r in rows if r["counter_status"] == "ok" and r["observed_at"]]
+    known_empty = snapshot["included_unique"] == 0 and snapshot["catalog_complete"] and snapshot["classification_complete"]
+    current_empty = known_empty and snapshot["finished_at"].astimezone(MSK).date() == today
+    result.update(
+        sum_total=sum(r["total"] for r in total_rows) if total_rows else 0 if known_empty else None,
+        sum_today_observed=sum(r["today"] for r in today_rows) if today_rows else 0 if known_empty else None,
+        sum_today=sum(r["today"] for r in current_rows) if current_rows else 0 if current_empty else None,
+        today_current=bool(current_rows or current_empty),
+        today_date=today,
+        observed_first_at=min(observations) if observations else None,
+        observed_last_at=max(observations) if observations else None,
+        coverage={"included_unique": snapshot["included_unique"], "total_known": len(total_rows),
+                  "today_known": len(today_rows), "today_current_known": len(current_rows),
+                  "closed_items": sum(bool(r.get("closed")) for r in rows)},
+    )
+    if isinstance(result.get("errors"), str):
+        result["errors"] = json.loads(result["errors"])
+    return result
+
+
+async def catalog_latest(d, now: datetime | None = None) -> list[dict]:
+    """The latest full-profile attempt for each rival, independent of SERP selection."""
+    now = now or datetime.now(timezone.utc)
+    snapshots = await d.fetch("""
+        SELECT DISTINCT ON (seller_url) * FROM market.catalog_runs
+        WHERE seller_url = ANY($1::text[])
+        ORDER BY seller_url, finished_at DESC, id DESC""", list(RIVALS))
+    rows = await d.fetch("""
+        SELECT catalog_id, item_id, observed_at, total, today, counter_status, closed
+        FROM market.catalog_items WHERE catalog_id = ANY($1::bigint[]) AND classification = 'included'
+        ORDER BY catalog_id, item_id""", [s["id"] for s in snapshots]) if snapshots else []
+    by_seller = {s["seller_url"]: s for s in snapshots}
+    result = []
+    for seller_url, name in RIVALS.items():
+        if seller_url in by_seller:
+            snapshot = by_seller[seller_url]
+            result.append(_catalog_summary(snapshot, [r for r in rows if r["catalog_id"] == snapshot["id"]], now))
+        else:
+            result.append({"seller_url": seller_url, "name": name, "status": "missing", "run_id": None,
+                "started_at": None, "finished_at": None, "discovered_unique": None, "included_unique": None,
+                "excluded_unique": None, "ambiguous_unique": None, "views_attempted": None, "views_succeeded": None,
+                "sum_total": None, "sum_today": None, "sum_today_observed": None, "today_current": False,
+                "today_date": now.astimezone(MSK).date(), "observed_first_at": None, "observed_last_at": None,
+                "catalog_complete": False, "classification_complete": False, "counters_complete": False,
+                "coverage": {"included_unique": None, "total_known": 0, "today_known": 0, "today_current_known": 0,
+                             "closed_items": 0}})
+    return result
+
+
 async def overview(d, city: str = "moskva") -> dict:
     """Всё для страницы: последний снимок каждого запроса (топ-30 с просмотрами), наши позиции за сутки / неделю /
-    месяц и по часам за сутки, города, конкуренты. Позиция магазина в снимке — его лучшее место (min pos)."""
+    месяц и по часам за сутки, города, конкуренты. Позиция магазина в снимке — его лучшее место (min pos).
+    all сохраняет отдельные городские снимки и позиции; общего ранга и средних по городам нет."""
     urls, shops = list(OURS), list(OURS.values())
-    snaps = await d.fetch("""
+    if city == "all":
+        snaps = await d.fetch("""
+            SELECT DISTINCT ON (city, query) id, city, query, at, total, pages FROM market.serp
+            WHERE city = ANY($1::text[]) AND query = ANY($2::text[]) AND at > now() - interval '2 days'
+            ORDER BY city, query, at DESC, id DESC""", list(CITY), TARGET_QUERIES)
+    else:
+        snaps = await d.fetch("""
         SELECT DISTINCT ON (query) id, query, at, total, pages FROM market.serp
-        WHERE city = $1 AND at > now() - interval '2 days' ORDER BY query, at DESC""", city)
+        WHERE city = $1 AND query = ANY($2::text[]) AND at > now() - interval '2 days'
+        ORDER BY query, at DESC""", city, TARGET_QUERIES)
     ids = [s["id"] for s in snaps]
     items = await d.fetch("""
         SELECT si.serp_id, si.pos, si.item_id, si.seller, si.seller_url, si.title, si.price, si.promoted, si.xl,
-               v.total, v.today, v.at AS vat, v.closed, v.reply, v.badges, p.total AS p_total, p.at AS pat, y.total AS y_total
+               v.total, v.today, v.at AS vat, v.closed, v.reply, v.badges, p.total AS p_total, p.at AS pat
         FROM market.serp_items si
         LEFT JOIN LATERAL (SELECT * FROM market.views WHERE item_id = si.item_id ORDER BY at DESC LIMIT 1) v ON true
         LEFT JOIN LATERAL (SELECT total, at FROM market.views WHERE item_id = si.item_id AND at <= v.at - interval '50 minutes'
                            ORDER BY at DESC LIMIT 1) p ON true
-        LEFT JOIN LATERAL (SELECT total FROM market.views WHERE item_id = si.item_id AND at <= v.at - interval '23 hours'
-                           ORDER BY at DESC LIMIT 1) y ON true
         WHERE si.serp_id = ANY($1::bigint[]) AND si.pos <= $2 ORDER BY si.serp_id, si.pos""", ids, TOP)
     now = await d.fetch("""
         SELECT si.serp_id, o.shop, min(si.pos) AS pos, count(*) FILTER (WHERE si.pos <= $4) AS in_top
         FROM market.serp_items si JOIN unnest($2::text[], $3::text[]) o(url, shop) ON si.seller_url = o.url
         WHERE si.serp_id = ANY($1::bigint[]) GROUP BY 1, 2""", ids, urls, shops, TOP)
-    stats = await d.fetch("""
-        WITH s AS (SELECT id, query, at FROM market.serp WHERE city = $1 AND at > now() - interval '30 days'),
+    stats = [] if city == "all" else await d.fetch("""
+        WITH s AS (SELECT id, query, at FROM market.serp WHERE city = $1 AND query = ANY($5::text[])
+                   AND at > now() - interval '30 days'),
         b AS (SELECT s.query, s.at, o.shop,
                      (SELECT min(pos) FROM market.serp_items si WHERE si.serp_id = s.id AND si.seller_url = o.url) AS pos
               FROM s CROSS JOIN unnest($2::text[], $3::text[]) o(url, shop))
@@ -273,21 +540,22 @@ async def overview(d, city: str = "moskva") -> dict:
                count(*) FILTER (WHERE pos <= $4 AND at > now() - interval '1 day') AS top1,
                count(*) FILTER (WHERE at > now() - interval '7 days') AS n7,
                count(*) FILTER (WHERE pos <= $4 AND at > now() - interval '7 days') AS top7
-        FROM b GROUP BY 1, 2""", city, urls, shops, TOP)
-    hours = await d.fetch("""
-        WITH s AS (SELECT id, query, date_trunc('hour', at) AS h FROM market.serp
-                   WHERE city = $1 AND at > now() - interval '24 hours'),
-        b AS (SELECT s.query, s.h, o.shop,
-                     (SELECT min(pos) FROM market.serp_items si WHERE si.serp_id = s.id AND si.seller_url = o.url) AS pos
-              FROM s CROSS JOIN unnest($2::text[], $3::text[]) o(url, shop))
-        SELECT query, h, shop, round(avg(pos))::int AS pos, count(*) AS n FROM b GROUP BY 1, 2, 3 ORDER BY 2""",
-                          city, urls, shops)
-    cities = await d.fetch("""
+        FROM b GROUP BY 1, 2""", city, urls, shops, TOP, TARGET_QUERIES)
+    hours = []
+    if city == "all":
+        # Reuse the exact selected IDs (including a 1–2 day old group), rather than
+        # silently showing a different city snapshot in the position matrix.
+        positions = {(row["serp_id"], row["shop"]): row["pos"] for row in now}
+        cities = [{"city": snap["city"], "query": snap["query"], "at": snap["at"], "pages": snap["pages"],
+                   "shop": shop, "pos": positions.get((snap["id"], shop))}
+                  for snap in snaps for shop in shops]
+    else:
+        cities = await d.fetch("""
         WITH s AS (SELECT DISTINCT ON (city, query) id, city, query, at, pages FROM market.serp
-                   WHERE at > now() - interval '1 day' ORDER BY city, query, at DESC)
+                   WHERE query = ANY($3::text[]) AND at > now() - interval '1 day' ORDER BY city, query, at DESC)
         SELECT s.city, s.query, s.at, s.pages, o.shop,
                (SELECT min(pos) FROM market.serp_items si WHERE si.serp_id = s.id AND si.seller_url = o.url) AS pos
-        FROM s CROSS JOIN unnest($1::text[], $2::text[]) o(url, shop)""", urls, shops)
+        FROM s CROSS JOIN unnest($1::text[], $2::text[]) o(url, shop)""", urls, shops, TARGET_QUERIES)
     rivals = await d.fetch("""
         SELECT r.url, (SELECT row_to_json(x) FROM (SELECT score, reviews, active, done, since, at FROM market.sellers
                                                    WHERE seller_url = r.url ORDER BY at DESC LIMIT 1) x) AS card,
@@ -296,28 +564,46 @@ async def overview(d, city: str = "moskva") -> dict:
                   AND day >= (now() AT TIME ZONE 'Europe/Moscow')::date - 7) AS rev_7
         FROM unnest($1::text[]) r(url)""", urls + list(RIVALS))
     state = await d.fetchrow("SELECT value, at FROM market.state WHERE key = 'collector'")
-    last = await d.fetchval("SELECT max(at) FROM market.serp")
+    last = (await d.fetchval("SELECT max(at) FROM market.serp WHERE query = ANY($1::text[]) AND city = ANY($2::text[])",
+                             TARGET_QUERIES, list(CITY)) if city == "all" else
+            await d.fetchval("SELECT max(at) FROM market.serp WHERE query = ANY($1::text[])", TARGET_QUERIES))
+    catalog = await catalog_latest(d)
+    full_round = await market_rounds.latest(d)
+    observed_now = datetime.now(timezone.utc)
+    item_rows = [_item(i, observed_now) for i in items]
+    if city == "all":
+        snapshot_scope = {s["id"]: (s["city"], s["query"]) for s in snaps}
+        for item in item_rows:
+            item["city"], item["query"] = snapshot_scope[item["serp_id"]]
     return {"city": city, "cities": CITY, "ours": OURS, "rivals": RIVALS, "top": TOP,
-            "snaps": [dict(s) for s in snaps], "items": [_item(i) for i in items], "now": [dict(x) for x in now],
+            "target_queries": TARGET_QUERIES,
+            "snaps": [dict(s) for s in snaps], "items": item_rows, "now": [dict(x) for x in now],
             "stats": [dict(s) for s in stats],
             "hours": [dict(x) for x in hours], "by_city": [dict(x) for x in cities],
             "sellers": [{"url": r["url"], "card": json.loads(r["card"]) if r["card"] else None, "rev_y": r["rev_y"],
                          "rev_7": r["rev_7"]} for r in rivals],
-            "state": dict(state) if state else None, "last": last}
+            "state": dict(state) if state else None, "last": last, "catalog_latest": catalog,
+            "last_successful_round": full_round,
+            "last_successful_round_at": full_round["finished_at"] if full_round else None}
 
 
-def _item(r) -> dict:
+def _item(r, now: datetime | None = None) -> dict:
     x = dict(r)
+    now = now or datetime.now(timezone.utc)
     hours = (x["vat"] - x["pat"]).total_seconds() / 3600 if x["vat"] and x["pat"] else None
     x["per_hour"] = round((x["total"] - x["p_total"]) / hours, 1) if hours and x["total"] is not None and x["p_total"] is not None else None
-    x["day"] = x["total"] - x["y_total"] if x["total"] is not None and x["y_total"] is not None else None
+    x["today_observed"] = x.get("today")
+    x["today_date"] = x["vat"].astimezone(MSK).date() if x["vat"] else None
+    x["today_current"] = bool(x["today_date"] == now.astimezone(MSK).date())
+    x["today"] = x["today_observed"] if x["today_current"] else None
+    x["day"] = x["today"]
     for k in ("p_total", "pat", "y_total"):
-        x.pop(k)
+        x.pop(k, None)
     return x
 
 
 @router.get("/overview")
 async def get_overview(city: str = "moskva", u=Depends(user), d=Depends(db)):
-    if city not in CITY:
+    if city != "all" and city not in CITY:
         raise HTTPException(400, "нет такого города")
     return await overview(d, city)

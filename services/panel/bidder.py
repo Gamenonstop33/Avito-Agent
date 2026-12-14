@@ -1,4 +1,16 @@
-"""Биддер ставок Avito. Подготовлен 02.12, в тот же день запущен: сначала на двух тестовых объявлениях, потом — Леонид:
+"""Биддер ставок Avito.
+
+11.12: strategy=market_test переделана по вводным Макса (bidder_market_rules.py, подробности там). Ведём только
+топ-5 по продажам за 30 дней (кроме лидера по просмотрам — он защищён) и «стрельнувшие» (2+ продажи за 7 дней):
+ставка ходит по 1 ₽ за полный обход от рабочей (panel.bidder_working) — вверх в высокий спрос рынка до рабочей +30%
+и предела по экономике, вниз в низкий спрос и ночью GameNonStop до рабочей −20%, в обычный — обратно к рабочей.
+Остальные стоят на рабочей ставке. Спрос — два крупных конкурента в топ-8 Москвы и просмотры объявлений топ-30
+к тем же часам прошлых дней (bidder_market.market_state). Пробы «+1 ₽ раз в сутки» и лестница 1 → 2 → 3 убраны
+(09–11.12 дали +2 ₽ 260 объявлениям без единого снижения; 11.12 откачены). Плюс: утреннее окно, тестовое
+объявление «дотянуть до топ-4» в полупустой выдаче, разгон «стрельнувших», наши просмотры против рынка.
+Ниже — историческое описание strategy=legacy, оно не применяется к market_test.
+
+Подготовлен 02.12, в тот же день запущен: сначала на двух тестовых объявлениях, потом — Леонид:
 «макс говорит запускай везде все, кроме топ 1 объявлений. нужно писать все подробные логи, если кто-то ставку изменит
 вручную, сразу алерт всем».
 
@@ -78,18 +90,22 @@ import logging
 import os
 import re
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from services.panel import bids
+from services.panel.bidder_market import market_state, shop_share
+from services.panel.bidder_market_rules import market_decision
+from services.panel.bidder_protection import protected_leader
 from services.panel.analytics import (GAMES_FROM, MSK, NOT_OTHER, PURCHASE_FEE, SHOPS, TAX_PAY, TAX_RATE, _TERM, _client,
                                       spend_by_hour)
 from services.panel.deps import db, user
 from shared import alerts
 
 log = logging.getLogger("panel.bidder")
+VK_ALERTS_ENABLED = False  # 10.12: ошибки и наблюдения биддера остаются в панели и логах.
 router = APIRouter(prefix="/api")
 EVERY = 30 * 60
 SET_PAUSE = 3.2          # setManual — не больше 20 в минуту
@@ -119,12 +135,35 @@ CREATE TABLE IF NOT EXISTS panel.bidder_decisions (
     bid numeric(10,2), new_bid numeric(10,2), target numeric(10,2), lim numeric(10,2), action text NOT NULL, rule text,
     reason text, views int, sales int, sales30 int, managed boolean NOT NULL, PRIMARY KEY (run_id, item_id));
 CREATE INDEX IF NOT EXISTS bidder_decisions_item ON panel.bidder_decisions (item_id, run_id DESC);
+ALTER TABLE panel.bidder_decisions ADD COLUMN IF NOT EXISTS extra jsonb NOT NULL DEFAULT '{}';
+CREATE TABLE IF NOT EXISTS panel.bidder_market_rounds (
+ shop text NOT NULL, round_id text NOT NULL, round_at timestamptz NOT NULL,
+ status text NOT NULL DEFAULT 'started', started_at timestamptz NOT NULL DEFAULT now(),
+ finished_at timestamptz, run_id bigint, error text,
+ PRIMARY KEY(shop,round_id), UNIQUE(shop,round_at));
+CREATE TABLE IF NOT EXISTS panel.bidder_market_progress (
+ shop text NOT NULL, item_id bigint NOT NULL, round_id text NOT NULL,
+ round_at timestamptz NOT NULL, direction int NOT NULL, streak int NOT NULL,
+ PRIMARY KEY(shop,item_id));
+-- 11.12: рабочая ставка объявления для market_test — от неё ведомые ходят вверх/вниз, остальные стоят на ней
+CREATE TABLE IF NOT EXISTS panel.bidder_working (
+ shop text NOT NULL, item_id bigint PRIMARY KEY, bid numeric(10,2) NOT NULL,
+ set_at timestamptz NOT NULL DEFAULT now(), source text NOT NULL);
 """
 LOG_DAYS = 30            # расчёты храним столько; смены ставок (bidder_log, bid_changes) — всегда
 
 # черновик настроек по документу — согласовать с заказчиком (п. 6 «Рамки для управления ставками»)
 DEFAULTS = {
     "mode": "off",
+    # Opt-in test: legacy night/sales rules below do not run in this strategy.
+    "strategy": "legacy",
+    "market_top_period": "7d",
+    "market_step": 0.15,
+    "market_step_rub": 3,
+    "market_day_up": 0.3,       # 11.12 (Макс): ведомое — от рабочей ставки +30% / −20%
+    "market_day_down": 0.2,
+    "market_hold_minutes": 0,
+    "market_day_floor_rub": 3,
     "style": "top",             # 'top' — ближе к топу, ночью выключен; 'low' — ниже, низкие ставки, круглосуточно
     "profit_per_sale": 300,     # желаемая прибыль с продажи, ₽ (пример из п. 3.2)
     "min_bid": None,            # ₽; None — минимум Avito
@@ -168,7 +207,7 @@ SUB_RX = re.compile(r"(?i)game ?pass|подписк|ultimate|гейм ?пасс"
 POS_DAYS, POS_BASE_DAYS, POS_MIN_VIEWS = 2, 7, 15   # 2 дня к 7 дням до них; меньше 15 просмотров в день — не судим
 ANCHOR_DAYS = 30
 RAMP_RULES = ("evening", "night", "morning")
-SHOP_DEFAULTS = {"GameNonStop": {"style": "top"}, "PREMIUM MARKET": {"style": "low", "night": None}}
+SHOP_DEFAULTS = {"GameNonStop": {"style": "top"}, "PREMIUM MARKET": {"style": "low"}}   # 11.12, Леонид: ночь и у PREMIUM
 # пики года (п. 2.2): (месяц, день) с — по включительно; через Новый год — два отрезка
 PEAKS = [((12, 25), (12, 31)), ((1, 1), (1, 9)), ((2, 14), (2, 14)), ((2, 23), (2, 23)), ((3, 8), (3, 8))]
 
@@ -212,6 +251,23 @@ class Item:
     serp_base: float | None = None          # … за сутки до последних 2 часов
 
 
+    market: dict = field(default_factory=dict)
+    protected: bool = False
+    protection_ready: bool = False
+    protection_reason: str = ""
+    market_progress: dict = field(default_factory=dict)
+    market_probe_at: datetime | None = None
+    bounds_at: datetime | None = None
+    working: float | None = None            # 11.12: рабочая ставка (panel.bidder_working)
+    core: bool = False                      # … ведём: топ-N по продажам или «стрельнуло»
+    core_why: str = ""
+    bidder_set: bool = False                # … текущую ставку поставил биддер (после рабочей)
+    hot: bool = False                       # … «стрельнуло»: продажи за 7 дней обгоняют обычный темп
+    test: bool = False                      # … тестовое: в полупустой выдаче тянем к топ-4 (Макс 11.12)
+    views_today: int | None = None
+    contacts_today: int | None = None
+
+
 @dataclass
 class Ctx:
     now: datetime               # МСК
@@ -228,6 +284,13 @@ class Ctx:
     kind_conv: dict = field(default_factory=dict)     # доля покупающих: подписки / игры
     views_base: float | None = None     # просмотров магазина в день: неделя до последних 2 дней
     views_now: float | None = None      # … последние 2 полных дня
+
+
+    market: dict = field(default_factory=dict)
+    protection: dict = field(default_factory=dict)
+    economic_evidence: bool = False
+    market_demand: dict = field(default_factory=dict)   # 11.12: спрос рынка (bidder_market.market_state)
+    market_share: dict = field(default_factory=dict)    # … наши просмотры против рынка (bidder_market.shop_share)
 
 
 @dataclass
@@ -361,16 +424,30 @@ def decide(it: Item, ctx: Ctx, cfg: dict) -> Decision:
     if it.item_id in (cfg["exclude"] or []):
         return Decision(**base, new_bid=None, target=None, lim=None, action="skip", rule="exclude",
                         reason="галочка «Ведёт биддер» снята — не трогаем")
+    if cfg.get("strategy") == "market_test" and it.protected:
+        return Decision(**base, new_bid=None, target=None, lim=None, action="skip", rule="market_top1",
+                        reason="лидер магазина по просмотрам — защищён от изменения ставки")
     if it.mode != "manual" or it.bid is None:
         why = {"auto": "автостратегия Avito", "none": "без продвижения"}.get(it.mode or "", "ставка неизвестна")
         return Decision(**base, new_bid=None, target=None, lim=None, action="skip", reason=f"{why} — не трогаем")
     if it.manual_at and ctx.now - it.manual_at < timedelta(hours=24):
         return Decision(**base, new_bid=None, target=None, lim=None, action="skip", rule="manual",
                         reason=f"ставку поменяли вручную {it.manual_at:%d.%m в %H:%M} — не трогаем сутки")
-    if it.last_set is not None and it.last_set_at and abs(it.bid - it.last_set) >= 0.5 \
+    if it.last_set is not None and it.last_set_at and abs(it.bid - it.last_set) >= 0.005 \
             and ctx.now - it.last_set_at < timedelta(hours=24):
         return Decision(**base, new_bid=None, target=None, lim=None, action="skip", rule="manual",
                         reason=f"ставку поменяли вручную после биддера ({_rub(it.last_set)} → {_rub(it.bid)}) — не трогаем сутки")
+    if cfg.get("strategy") == "market_test":
+        lim = limit_bid(it, ctx, cfg)
+        if not it.protection_ready:
+            return Decision(**base, new_bid=it.bid, target=None, lim=lim, action="keep", rule="market_protection",
+                            reason=it.protection_reason or "не удалось проверить лидера магазина — держим ставку")
+        m = market_decision(it, ctx, cfg, lim)
+        off = "up" if m["action"] == "up" and not cfg["up"] else "down" if m["action"] == "down" and not cfg["down"] else None
+        if off:
+            m |= {"new_bid": it.bid, "action": "keep", "rule": "market_hold",
+                  "reason": m["reason"] + f"; галочка «{'Поднимать' if off == 'up' else 'Снижать'}» снята — не меняем"}
+        return Decision(**base, **m)
     lim = limit_bid(it, ctx, cfg, cfg["pilot_profit"] if pilot else None)
     lo = max(it.avito_min or 1.0, cfg["min_bid"] or 0)
     lo = float(int(lo) + (lo % 1 > 0))            # целые рубли вверх: 2,40 → 3
@@ -544,7 +621,7 @@ WITH ev AS (
   SELECT item_id, at, new_penny / 100.0, old_penny / 100.0 FROM panel.bid_changes WHERE shop=$1 AND new_mode='manual')
 SELECT i.item_id,
        coalesce((SELECT v FROM ev e WHERE e.item_id=i.item_id AND e.at <= $2 ORDER BY e.at DESC LIMIT 1),
-                (SELECT ov FROM ev e WHERE e.item_id=i.item_id AND e.at > $2 ORDER BY e.at LIMIT 1)) AS bid
+                (SELECT coalesce(ov,v) FROM ev e WHERE e.item_id=i.item_id AND e.at > $2 ORDER BY e.at LIMIT 1)) AS bid
   FROM (SELECT DISTINCT item_id FROM ev) i"""
 
 
@@ -552,7 +629,7 @@ async def bids_at(d, shop: str, at: datetime) -> dict[int, float]:
     return {r["item_id"]: r["bid"] for r in await d.fetch(BID_AT, shop, at, list(RAMP_RULES)) if r["bid"]}
 
 
-async def context(d, shop: str, cfg: dict, now: datetime) -> tuple[Ctx, list[Item]]:
+async def context(d, shop: str, cfg: dict, now: datetime, market_round_at: datetime | None = None) -> tuple[Ctx, list[Item]]:
     today = now.date()
     since = today - timedelta(days=cfg["window_days"])
     sales = {r["item_id"]: r for r in await d.fetch(net_sales_sql(shop), shop, since, today, list(TAX_PAY), TAX_RATE)}
@@ -589,7 +666,11 @@ async def context(d, shop: str, cfg: dict, now: datetime) -> tuple[Ctx, list[Ite
         "FROM panel.avito_items_daily WHERE shop=$1 AND day >= $2 AND day < $4 GROUP BY 1",
         shop, cut - timedelta(days=POS_BASE_DAYS), cut, today)}
     vb_all, vn_all = sum(x[0] for x in pos.values()), sum(x[1] for x in pos.values())
-    day_base = await bids_at(d, shop, now - timedelta(hours=24))
+    if cfg.get("strategy") == "market_test":
+        day_base = {r["item_id"]: float(r["bid"]) for r in await d.fetch(
+            BID_AT, shop, now - timedelta(hours=24), []) if r["bid"] is not None}
+    else:
+        day_base = await bids_at(d, shop, now - timedelta(hours=24))
     bid_then = await bids_at(d, shop, now - timedelta(days=POS_DAYS + 1))
 
     def share(item_id: int) -> tuple[float | None, float | None]:
@@ -619,12 +700,12 @@ async def context(d, shop: str, cfg: dict, now: datetime) -> tuple[Ctx, list[Ite
         pil[item] = (float(first["old_bid"]) if first["old_bid"] is not None else None, v["base"], v["now"])
     items = []
     for r in await d.fetch(
-            "SELECT b.item_id, a.title, b.mode, b.bid_penny, b.rec_penny, b.min_penny, b.max_penny FROM panel.avito_bids b "
+            "SELECT b.item_id, a.title, b.mode, b.bid_penny, b.rec_penny, b.min_penny, b.max_penny, b.rec_at FROM panel.avito_bids b "
             "JOIN panel.avito_ads a USING (item_id) WHERE b.shop=$1 AND a.status='active' ORDER BY b.item_id", shop):
         s, lg, man = sales.get(r["item_id"]), last.get(r["item_id"]), manual.get(r["item_id"])
         p = lambda k: r[k] / 100 if r[k] else None
         items.append(Item(item_id=r["item_id"], title=r["title"], mode=r["mode"], bid=p("bid_penny"), avito_min=p("min_penny"),
-                          avito_max=p("max_penny"), rec=p("rec_penny"), views=views.get(r["item_id"], 0) or 0,
+                          avito_max=p("max_penny"), rec=p("rec_penny"), bounds_at=r["rec_at"], views=views.get(r["item_id"], 0) or 0,
                           sales=s["n"] if s else 0, margin=float(s["margin"] or 0) if s else 0.0,
                           last_set=float(lg["new_bid"]) if lg else None,
                           last_set_at=lg["at"].astimezone(MSK) if lg else None,
@@ -654,7 +735,77 @@ async def context(d, shop: str, cfg: dict, now: datetime) -> tuple[Ctx, list[Ite
               views_base=vb_all / POS_BASE_DAYS if vb_all else None, views_now=vn_all / POS_DAYS if vb_all else None)
     if ctx.cash is not None:
         ctx.cash = float(ctx.cash)
+    if cfg.get("strategy") == "market_test":
+        await market_context(d, shop, cfg, now, ctx, items, last, manual, market_round_at)
+        ctx.economic_evidence = n_all >= 3 and v_all >= 50
     return ctx, items
+
+
+async def market_context(d, shop, cfg, now, ctx, items, last, manual, market_round_at=None) -> None:
+    """11.12: вводные правил market_test — лидер, спрос рынка, места в Москве, рабочие ставки, кого ведём, сегодня."""
+    from services.panel.bidder_market_rules import setting
+    protection = await protected_leader(d, shop, now, cfg["market_top_period"])
+    demand, positions = await market_state(d, now, [it.item_id for it in items], requested_round_at=market_round_at)
+    ctx.market, ctx.protection, ctx.market_demand = demand, protection, demand
+    ctx.market_share = await shop_share(d, shop, now, demand.get("market_ratio_3h"))
+    # рабочие ставки: первая запись — текущая ставка; ручная смена после записи — новая рабочая
+    work = {r["item_id"]: r for r in await d.fetch(
+        "SELECT item_id, bid, set_at FROM panel.bidder_working WHERE shop=$1", shop)}
+    for it in items:
+        if it.mode != "manual" or it.bid is None:
+            continue
+        w, man = work.get(it.item_id), manual.get(it.item_id)
+        if w is None or (man and man > w["set_at"] and abs(float(w["bid"]) - it.bid) >= 0.005):
+            src = "seed" if w is None else "manual"
+            await d.execute("INSERT INTO panel.bidder_working (shop, item_id, bid, set_at, source) VALUES ($1,$2,$3,now(),$4) "
+                            "ON CONFLICT (item_id) DO UPDATE SET bid=EXCLUDED.bid, set_at=now(), source=EXCLUDED.source",
+                            shop, it.item_id, it.bid, src)
+            work[it.item_id] = {"item_id": it.item_id, "bid": it.bid, "set_at": now}
+    # кого ведём: топ-N по продажам за 30 дней (при равенстве — за 60), кроме лидера; «стрельнуло» — продажи за 7 дней
+    sold = {r["item_id"]: r for r in await d.fetch(
+        "SELECT item_id, count(*) FILTER (WHERE paid_at >= $2::timestamptz - interval '30 days') AS s30, "
+        "count(*) AS s60, count(*) FILTER (WHERE paid_at >= $2::timestamptz - interval '7 days') AS s7 "
+        "FROM panel.sales WHERE shop=$1 AND item_id > 0 AND paid_at >= $2::timestamptz - interval '60 days' GROUP BY 1",
+        shop, now)}
+    excluded = set(cfg.get("exclude") or [])     # сняли галочку «Ведёт биддер» — место в топ-5 занимает следующее
+    ranked = sorted((it for it in items if it.item_id not in protection["ids"] and it.mode == "manual"
+                     and it.item_id not in excluded and sold.get(it.item_id) and sold[it.item_id]["s30"] >= 2),
+                    key=lambda it: (-sold[it.item_id]["s30"], -sold[it.item_id]["s60"], it.item_id))
+    top_n = int(setting(cfg, "market_top_n"))
+    top = {it.item_id: n + 1 for n, it in enumerate(ranked[:top_n])}
+    hot_n, pace = int(setting(cfg, "market_hot_sales7")), setting(cfg, "market_hot_pace")
+    is_hot = lambda s: bool(s) and s["s7"] >= hot_n and s["s7"] >= pace * s["s30"]
+    today = {r["item_id"]: r for r in await d.fetch(
+        "SELECT item_id, views, contacts FROM panel.avito_items_daily WHERE shop=$1 AND day=$2", shop, now.date())}
+    for it in items:
+        s = sold.get(it.item_id)
+        it.hot = it.item_id not in protection["ids"] and it.item_id not in excluded and is_hot(s)
+        if it.item_id in top:
+            it.core, it.core_why = True, f"топ-{top[it.item_id]} по продажам ({s['s30']} за 30 дн.)"
+            if it.hot:
+                it.core_why += f", «стрельнуло»: {s['s7']} за 7 дн."
+        elif it.hot:
+            it.core, it.core_why = True, f"«стрельнуло»: {s['s7']} продаж за 7 дн. (за 30 — {s['s30']})"
+        w = work.get(it.item_id)
+        it.working = float(w["bid"]) if w else None
+        lg = last.get(it.item_id)
+        it.bidder_set = bool(w and lg and it.bid is not None and abs(float(lg["new_bid"]) - it.bid) < 0.005
+                             and lg["at"] > w["set_at"])
+        t = today.get(it.item_id)
+        it.views_today = t["views"] if t else 0
+        it.contacts_today = t["contacts"] if t else 0
+        it.protected = it.item_id in protection["ids"]
+        it.protection_ready = protection["ready"]
+        it.protection_reason = protection["reason"]
+        it.market = {"ready": demand.get("ready", False), "position": positions.get(it.item_id),
+                     "round_id": demand.get("round_id"), "round_at": demand.get("round_at")}
+    # тестовое объявление (Макс 11.12): одно на магазин — с трастом Avito, то есть лучшее по продажам после главного
+    # («пример — второе по продажам у gamenonstop»); можно задать вручную market_test_item
+    chosen = cfg.get("market_test_item") or (ranked[0].item_id if ranked else None)
+    for it in items:
+        it.test = it.core and it.item_id == chosen
+        if it.test:
+            it.core_why += "; тестовое"
 
 
 SERP_SQL = """
@@ -696,13 +847,14 @@ async def serp_positions(d, shop: str, now: datetime) -> dict[int, dict]:
     return best
 
 
-async def plan(d, shop: str, now: datetime | None = None) -> dict:
+async def plan(d, shop: str, now: datetime | None = None, market_round_at: datetime | None = None) -> dict:
     now = now or datetime.now(MSK)
     cfg = await load_config(d, shop)
-    ctx, items = await context(d, shop, cfg, now)
+    ctx, items = await context(d, shop, cfg, now, market_round_at=market_round_at)
     out = [decide(it, ctx, cfg) for it in items]
-    lost = [{"item_id": it.item_id, "title": it.title, "bid": it.bid, "bid_then": it.bid_then, "why": why}
-            for it in items if (why := lost_position(it, ctx, cfg))]
+    lost = [] if cfg.get("strategy") == "market_test" else [
+        {"item_id": it.item_id, "title": it.title, "bid": it.bid, "bid_then": it.bid_then, "why": why}
+        for it in items if (why := lost_position(it, ctx, cfg))]
     days = cfg["window_days"]
     # при тех же просмотрах: Σ просмотров в сутки × (новая − текущая ставка)
     delta = sum(x.views / days * ((x.new_bid or 0) - (x.bid or 0)) for x in out if x.action in ("up", "down"))
@@ -729,11 +881,14 @@ def busy(shop: str) -> asyncio.Lock:
 
 
 async def warn(shop: str, text: str) -> None:
-    """Сбой биддера — техническим админам, не чаще раза в 3 часа на магазин."""
+    """Сбой биддера — в журнал, не чаще раза в 3 часа на магазин; VK отключён."""
     now = datetime.now(MSK)
     if shop in _warned and now - _warned[shop] < timedelta(hours=3):
         return
     _warned[shop] = now
+    log.warning("Биддер %s: %s", shop, text)
+    if not VK_ALERTS_ENABLED:
+        return
     try:
         await alerts.notify_admins(f"⚠️ Биддер {shop}: {text}"[:1500])
     except Exception:
@@ -742,10 +897,12 @@ async def warn(shop: str, text: str) -> None:
 
 async def set_bid(d, av, shop: str, item_id: int, old: float | None, new: float, reason: str, rollback: bool = False,
                   rule: str | None = None, day_bid: float | None = None) -> bool:
+    if rule and rule.startswith("market_"):
+        return await _set_market_bid(d, av, shop, item_id, old, new, reason, rule)
     async with bids.lock(shop):                # сверка ставок не должна увидеть половину смены (bids.refresh_bids)
         try:
             await av._req("POST", "/cpxpromo/1/setManual",
-                          json={"itemID": int(item_id), "actionTypeID": ACTION_VIEW, "bidPenny": int(round(new)) * 100})
+                          json={"itemID": int(item_id), "actionTypeID": ACTION_VIEW, "bidPenny": int(round(new * 100))})
             ok, err = True, None
         except Exception as e:
             ok, err = False, str(e)[:500]
@@ -754,15 +911,89 @@ async def set_bid(d, av, shop: str, item_id: int, old: float | None, new: float,
                         shop, item_id, old, new, reason, ok, err, rollback, rule, day_bid)
         if ok:
             await d.execute("UPDATE panel.avito_bids SET bid_penny=$2, mode='manual', checked_at=now() WHERE item_id=$1",
-                            item_id, int(round(new)) * 100)
+                            item_id, int(round(new * 100)))
     log.info("биддер %s %s: %s → %s%s%s", shop, item_id, old, new, " (откат)" if rollback else "",
              "" if ok else f" — ОШИБКА: {err}")
     return ok
 
 
+def _market_provider_error(response, secret=None):
+    """Only bounded, redacted code/message fields; never response headers/body dumps."""
+    try:
+        raw = response.json()
+    except Exception:
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    error = raw.get("error")
+    fields = error if isinstance(error, dict) else raw
+    code = fields.get("code")
+    message = fields.get("message")
+    parts = []
+    if type(code) in (int, str):
+        code = str(code)
+        if secret:
+            code = code.replace(secret, "[redacted]")
+        if re.fullmatch(r"[\w.-]{1,60}", code):
+            parts.append("code=" + code)
+    if isinstance(message, str):
+        if secret:
+            message = message.replace(secret, "[redacted]")
+        message = re.sub(r"https?://\S+", "[url]", message, flags=re.I)
+        message = re.sub(r"\bBearer\s+\S+", "Bearer [redacted]", message, flags=re.I)
+        message = re.sub(r'''(?i)\b(authorization|cookie|set-cookie|(?:access[_-]?)?token|api[_-]?key|secret|password)["']?\s*[:=]\s*["']?[^\s,;"']+''', r"\1=[redacted]", message)
+        # Opaque long values are not useful validation diagnostics.
+        message = re.sub(r"[A-Za-z0-9_+/=.-]{40,}", "[redacted]", message)
+        message = " ".join(message.split())[:240]
+        if message:
+            parts.append("message=" + message)
+    return "; ".join(parts)
+
+
+async def _set_market_bid(d, av, shop, item_id, old, new, reason, rule):
+    """One write attempt; log and provider readback precede any cache/progress update."""
+    penny = int(round(new * 100))
+    if penny % 100 or abs(new * 100 - penny) > 0.000001:
+        raise ValueError("market bid must be a whole number of rubles")
+    async with bids.lock(shop):
+        log_id = await d.fetchval("INSERT INTO panel.bidder_log(shop,item_id,old_bid,new_bid,reason,ok,error,rule) "
+            "VALUES($1,$2,$3,$4,$5,false,'awaiting provider confirmation',$6) RETURNING id", shop,item_id,old,new,reason,rule)
+        status, provider_error = None, ""
+        try:
+            token = await av._get_token()
+            response = await av._http.request("POST","/cpxpromo/1/setManual",
+                headers={"Authorization":"Bearer "+token},
+                json={"itemID":item_id,"actionTypeID":ACTION_VIEW,"bidPenny":penny})
+            status = response.status_code
+            provider_error = _market_provider_error(response, token)
+        except Exception:
+            pass  # The outcome may be unknown; never repeat the write blindly.
+        confirmed = False
+        for delay in (0,1,2):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                raw = await av._req("POST","/cpxpromo/1/getPromotionsByItemIds",json={"itemIDs":[item_id]})
+                rows = raw.get("items") if isinstance(raw,dict) else None
+                matches = [r for r in rows if isinstance(r,dict) and r.get("itemID")==item_id] if isinstance(rows,list) else []
+                manual = matches[0].get("manualPromotion") if len(matches)==1 else None
+                confirmed = isinstance(manual,dict) and type(manual.get("bidPenny")) is int and manual["bidPenny"]==penny
+                if confirmed:
+                    break
+            except Exception:
+                continue
+        outcome = "provider rejected" if status == 400 else "provider confirmation pending"
+        error = f"{outcome}; http={status}; {provider_error or 'no safe details'}"
+        await d.execute("UPDATE panel.bidder_log SET ok=$2,error=$3 WHERE id=$1",log_id,confirmed,
+                        None if confirmed else error)
+        if confirmed:
+            await d.execute("UPDATE panel.avito_bids SET bid_penny=$2,mode='manual',checked_at=now() WHERE item_id=$1",item_id,penny)
+        return confirmed
+
+
 async def apply(d, av, shop: str, decisions: list[dict], cfg: dict) -> dict:
     """Записать решения в Avito. Перед каждой сменой: режим не выключили и ставка та же, от которой считали."""
-    out = {"sent": 0, "failed": 0, "skipped": 0, "note": None}
+    out = {"sent": 0, "failed": 0, "skipped": 0, "note": None, "sent_ids": []}
     if not live():
         return out
     row = 0
@@ -771,19 +1002,39 @@ async def apply(d, av, shop: str, decisions: list[dict], cfg: dict) -> dict:
             if x["action"] not in ("up", "down") or not is_managed(cfg, x["item_id"]):
                 continue
             now_cfg = await load_config(d, shop)
+            if now_cfg != cfg:
+                out["note"] = "режим выключили — остальные смены не отправлены" if now_cfg["mode"] != "auto" else \
+                    "настройки изменились после расчёта — ждём нового плана"
+                break
             if not is_managed(now_cfg, x["item_id"]):
                 if now_cfg["mode"] != "auto":
                     out["note"] = "режим выключили — остальные смены не отправлены"
                     break
                 out["skipped"] += 1
                 continue
-            cur = await d.fetchrow("SELECT mode, bid_penny FROM panel.avito_bids WHERE item_id=$1", x["item_id"])
-            if not cur or cur["mode"] != "manual" or abs((cur["bid_penny"] or 0) / 100 - x["bid"]) >= 0.5:
+            if now_cfg.get("strategy") == "market_test":
+                round_at = x.get("extra", {}).get("market", {}).get("round_at")
+                check_ctx, check_items = await context(d, shop, now_cfg, datetime.now(MSK),
+                    market_round_at=datetime.fromisoformat(round_at) if round_at else None)
+                item = next((it for it in check_items if it.item_id == x["item_id"]), None)
+                check = decide(item, check_ctx, now_cfg) if item else None
+                if check is None or check.action != x["action"] or check.new_bid != x["new_bid"] \
+                        or check.bid != x["bid"]:
+                    out["skipped"] += 1
+                    continue
+                if await load_config(d, shop) != now_cfg:
+                    out["note"] = "настройки изменились при проверке — ждём нового плана"
+                    break
+            cur = await d.fetchrow("SELECT b.mode, b.bid_penny FROM panel.avito_bids b "
+                                  "JOIN panel.avito_ads a USING(item_id) "
+                                  "WHERE b.item_id=$1 AND a.status='active'", x["item_id"])
+            if not cur or cur["mode"] != "manual" or abs((cur["bid_penny"] or 0) / 100 - x["bid"]) >= 0.005:
                 out["skipped"] += 1            # поменяли, пока шла серия — решим в следующий раз
                 continue
             if await set_bid(d, av, shop, x["item_id"], x["bid"], x["new_bid"], x["reason"], rule=x.get("rule"),
                              day_bid=x.get("day_bid")):
                 out["sent"] += 1
+                out["sent_ids"].append(x["item_id"])
                 row = 0
             else:
                 out["failed"] += 1
@@ -817,7 +1068,7 @@ async def rollback(d, av, shop: str, since: datetime | None = None) -> int:
     async with busy(shop):
         for r in await d.fetch(ROLLBACK_ROWS, shop, since):
             cur = await d.fetchval("SELECT bid_penny FROM panel.avito_bids WHERE item_id=$1", r["item_id"])
-            if cur is not None and abs(cur / 100 - float(r["old_bid"])) < 0.5:
+            if cur is not None and abs(cur / 100 - float(r["old_bid"])) < 0.005:
                 continue
             n += await set_bid(d, av, shop, r["item_id"], cur / 100 if cur else None, float(r["old_bid"]), "откат",
                                rollback=True)
@@ -833,18 +1084,168 @@ async def save_run(d, shop: str, p: dict) -> int:
         shop, cfg["mode"], json.dumps(cfg, default=str), json.dumps(p["ctx"], default=str), json.dumps(p["counts"]))
     await d.executemany(
         "INSERT INTO panel.bidder_decisions (run_id, item_id, bid, new_bid, target, lim, action, rule, reason, views, sales, "
-        "sales30, managed) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+        "sales30, managed, extra) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb)",
         [(run, x["item_id"], x["bid"], x["new_bid"], x["target"], x["lim"], x["action"], x["rule"], x["reason"], x["views"],
-          x["sales"], x["sales30"], is_managed(cfg, x["item_id"]))
+          x["sales"], x["sales30"], is_managed(cfg, x["item_id"]) and x["rule"] != "market_top1",
+          json.dumps(x.get("extra", {}), default=str))
          for x in p["items"] if x["action"] != "skip" or x["rule"]])
     await d.execute("DELETE FROM panel.bidder_runs WHERE at < now() - make_interval(days => $1)", LOG_DAYS)
     return run
+
+
+
+async def _store_round_plan(d, shop, p):
+    await d.execute("DELETE FROM panel.bidder_plan WHERE shop=$1", shop)
+    await d.executemany("INSERT INTO panel.bidder_plan(shop,item_id,bid,new_bid,target,lim,action,reason) "
+                        "VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+        [(shop,x["item_id"],x["bid"],x["new_bid"],x["target"],x["lim"],x["action"],x["reason"]) for x in p["items"]])
+    return await save_run(d, shop, p)
+
+
+async def _refresh_market_bounds(d, av, shop, p, budget):
+    """Refresh only eligible stale candidates, within one completion's GET budget."""
+    out = {"attempted":0, "updated":0, "failed":0, "rate_limited":False}
+    for x in p["items"]:
+        if budget["remaining"] <= 0:
+            break
+        remaining = budget["deadline"] - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            break
+        extra = x.get("extra",{})
+        if not is_managed(p["cfg"],x["item_id"]) or extra.get("market",{}).get("ready") is not True \
+                or not (x["action"] in ("up","down") or x.get("rule") == "market_bounds") \
+                or (extra.get("guards",{}).get("bounds_fresh") is True and x.get("rule") != "market_bounds") \
+                or x.get("lim") is None or not x["lim"] > 0:
+            continue
+        budget["remaining"] -= 1
+        out["attempted"] += 1
+        try:
+            values = await asyncio.wait_for(bids.read_rec_once(av,x["item_id"]), timeout=remaining)
+            remaining = budget["deadline"] - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            await asyncio.wait_for(bids.save_rec(d,shop,x["item_id"],values), timeout=remaining)
+            out["updated"] += 1
+        except Exception as error:
+            out["failed"] += 1
+            if getattr(error,"status",None) == 429:
+                out["rate_limited"] = True
+                budget["remaining"] = 0
+                break
+            if isinstance(error,TimeoutError):
+                break
+    return out
+
+
+async def _process_market_shop(d, shop, prefix, round_id, round_at, *, preflight_budget=None):
+    """At most one execution per coherent completed round, across app processes.
+
+    Claim precedes any provider write. A crashed claim is not blindly replayed;
+    the next fresh completion reconciles provider bids before another decision.
+    """
+    key = "bidder-market-round:" + shop
+    locked = await d.fetchval("SELECT pg_try_advisory_lock(hashtextextended($1,0))", key)
+    if not locked:
+        return {"shop":shop,"status":"busy","retry":True}
+    av, claimed, apply_started = None, False, False
+    try:
+        cfg = await load_config(d, shop)
+        if cfg.get("strategy") != "market_test" or cfg["mode"] not in ("advise","auto"):
+            return {"shop":shop,"status":"disabled"}
+        registered = await d.fetchrow("SELECT round_at,finished_at FROM market.full_rounds "
+            "WHERE run_id::text=$1 AND round_at=$2", str(round_id), round_at)
+        if registered is None:
+            return {"shop":shop,"status":"unregistered"}
+        now = datetime.now(MSK)
+        claim = await d.fetchval("INSERT INTO panel.bidder_market_rounds(shop,round_id,round_at) "
+            "VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING round_id",shop,str(round_id),round_at)
+        if claim is None:
+            return {"shop":shop,"status":"duplicate"}
+        claimed = True
+        newer = await d.fetchval("SELECT EXISTS(SELECT 1 FROM panel.bidder_market_rounds WHERE shop=$1 "
+            "AND round_at>$2)",shop,round_at)
+        if newer or not timedelta(0) <= now-round_at <= timedelta(minutes=45) or registered["finished_at"] > now:
+            await d.execute("UPDATE panel.bidder_market_rounds SET status='stale',finished_at=now() WHERE shop=$1 AND round_id=$2",shop,str(round_id))
+            return {"shop":shop,"status":"stale"}
+        if cfg["mode"] == "auto" and live():
+            av = _client(prefix)
+            await bids.refresh_bids(d,shop,av,notify=False)
+        p = await plan(d, shop, market_round_at=round_at)
+        preflight = None
+        if av:
+            budget = preflight_budget if preflight_budget is not None else {
+                "remaining":20,"deadline":asyncio.get_running_loop().time()+90}
+            preflight = await _refresh_market_bounds(d,av,shop,p,budget)
+            if preflight["updated"]:
+                p = await plan(d, shop, market_round_at=round_at)
+        run = await _store_round_plan(d, shop, p)
+        apply_started = bool(av)
+        result = await apply(d,av,shop,p["items"],p["cfg"]) if av else {"sent":0,"failed":0,"skipped":0,"note":None,"sent_ids":[]}
+        progress = []
+        for x in p["items"]:
+            state = x.get("extra",{}).get("signal",{})
+            if not state.get("round_id") or not state.get("round_at"):
+                # Exclusions/manual holds also break confirmation sequences.
+                state = {"round_id":round_at.isoformat(),"round_at":round_at.isoformat(),"direction":0,"streak":0}
+            direction, streak = state.get("direction",0), state.get("streak",0)
+            if x["action"] in ("up","down") and (not av or x["item_id"] not in result["sent_ids"]):
+                direction, streak = 0, 0
+            # A rejected/neutral completed event still breaks the previous sequence,
+            # even if its feature diagnostic mentions an older usable snapshot.
+            progress.append((shop,x["item_id"],round_at.astimezone(timezone.utc).isoformat(),round_at,direction,streak))
+        async with d.transaction():
+            await d.executemany("INSERT INTO panel.bidder_market_progress(shop,item_id,round_id,round_at,direction,streak) "
+                "VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(shop,item_id) DO UPDATE SET round_id=EXCLUDED.round_id,"
+                "round_at=EXCLUDED.round_at,direction=EXCLUDED.direction,streak=EXCLUDED.streak "
+                "WHERE panel.bidder_market_progress.round_at < EXCLUDED.round_at",progress)
+            await d.execute("UPDATE panel.bidder_runs SET sent=$2,failed=$3,skipped=$4,note=$5,seconds=$6 WHERE id=$1",
+                run,result["sent"],result["failed"],result["skipped"],result["note"],int((datetime.now(MSK)-now).total_seconds()))
+            await d.execute("UPDATE panel.bidder_market_rounds SET status='done',finished_at=now(),run_id=$3 WHERE shop=$1 AND round_id=$2",shop,str(round_id),run)
+        return {"shop":shop,"status":"done","run_id":run,"bounds_preflight":preflight,**result}
+    except Exception as error:
+        if not apply_started:
+            if claimed:
+                await d.execute("DELETE FROM panel.bidder_market_rounds WHERE shop=$1 AND round_id=$2",shop,str(round_id))
+            return {"shop":shop,"status":"retry_prewrite","error_type":type(error).__name__,"retry":True}
+        if claimed:
+            await d.execute("UPDATE panel.bidder_market_rounds SET status='failed',finished_at=now(),error=$3 "
+                "WHERE shop=$1 AND round_id=$2",shop,str(round_id),type(error).__name__)
+        return {"shop":shop,"status":"failed","error_type":type(error).__name__}
+    finally:
+        if av:
+            await av.close()
+        await d.execute("SELECT pg_advisory_unlock(hashtextextended($1,0))", key)
+
+
+async def process_market_round(d, round_id: str, round_at: datetime) -> dict:
+    """Completion-worker hook; d is one acquired asyncpg Connection, not a pool.
+
+    Call only after market.full_rounds commit. round_at is the exact first SERP
+    anchor timestamp. No external notifications or legacy sales/night cycle.
+    Mark bidder_done only when retry=False; duplicate/crash claims are not replayed.
+    """
+    if not isinstance(round_id,str) or not round_id or len(round_id)>128:
+        raise ValueError("invalid_round_id")
+    if not isinstance(round_at,datetime) or round_at.tzinfo is None:
+        raise ValueError("aware_round_at_required")
+    budget = {"remaining":20,"deadline":asyncio.get_running_loop().time()+90}
+    shops = [await _process_market_shop(d,shop,prefix,round_id,round_at,preflight_budget=budget) for shop,_,_,prefix in SHOPS]
+    return {"round_id":round_id,"shops":shops,"retry":any(s.get("retry") for s in shops)}
 
 
 async def cycle(d, shop: str, prefix: str) -> None:
     """Один круг магазина: сверить ставки → посчитать → записать в журнал → отправить в Avito."""
     cfg = await load_config(d, shop)
     if cfg["mode"] not in ("advise", "auto"):
+        return
+    if cfg.get("strategy") == "market_test":
+        row = await d.fetchrow("SELECT run_id::text AS round_id,round_at FROM market.full_rounds "
+                               "WHERE finished_at<=now() ORDER BY round_at DESC LIMIT 1")
+        if row:
+            if hasattr(d, "acquire"):
+                async with d.acquire() as con:
+                    return await _process_market_shop(con, shop, prefix, row["round_id"], row["round_at"])
+            return await _process_market_shop(d, shop, prefix, row["round_id"], row["round_at"])
         return
     t0 = datetime.now(MSK)
     av = _client(prefix) if cfg["mode"] == "auto" and live() else None
@@ -910,18 +1311,24 @@ async def watch(d, shop: str, lost: list[dict]) -> None:
                      "выдаче, не поднялись ли конкуренты, не отклонено ли. Биддер его не снижает.")
         await put(key, "1")
     if lines:
-        await alerts.send_alert(d, f"{alerts.TAG_INFO} · Объявления {shop}\n\n" + "\n\n".join(lines))
+        log.info("Наблюдения по объявлениям %s: %s", shop, " | ".join(lines))
+        if VK_ALERTS_ENABLED:
+            await alerts.send_alert(d, f"{alerts.TAG_INFO} · Объявления {shop}\n\n" + "\n\n".join(lines))
 
 
 async def shop_loop(d, shop: str, prefix: str) -> None:
     while True:
         t0 = asyncio.get_running_loop().time()
+        every = EVERY
         try:
             await cycle(d, shop, prefix)
+            cfg = await load_config(d, shop)
+            if cfg.get("strategy") == "market_test":
+                every = 15 * 60
         except Exception as e:
             log.exception("биддер %s", shop)
             await warn(shop, f"расчёт не прошёл, ставки не менялись: {type(e).__name__} {e}")
-        await asyncio.sleep(max(60.0, EVERY - (asyncio.get_running_loop().time() - t0)))
+        await asyncio.sleep(max(60.0, every - (asyncio.get_running_loop().time() - t0)))
 
 
 async def bidder_loop(d) -> None:
@@ -930,11 +1337,17 @@ async def bidder_loop(d) -> None:
     await asyncio.gather(*(shop_loop(d, shop, prefix) for shop, _, _, prefix in SHOPS))
 
 
+def public_actor(value):
+    if value and re.match(r"(?i)^(codex|chatgpt|openai|user-authorized|system|script)(?:$|[:/ _-])", str(value)):
+        return "служебное обновление"
+    return value
+
+
 @router.get("/bidder")
 async def preview(shop: str = "", u=Depends(user), d=Depends(db)):
     """Что поставил бы биддер прямо сейчас — только расчёт, ставки не меняются."""
     shops = [s[0] for s in SHOPS if not shop or s[0] == shop]
-    meta = {r["shop"]: {"updated_at": r["updated_at"], "updated_by": r["updated_by"]} for r in await d.fetch(
+    meta = {r["shop"]: {"updated_at": r["updated_at"], "updated_by": public_actor(r["updated_by"])} for r in await d.fetch(
         "SELECT shop, updated_at, updated_by FROM panel.bidder_config")}
     out = []
     for s in shops:
@@ -993,6 +1406,11 @@ def _num(v, lo, hi, name, integer=False, none=False):
 def clean_config(raw: dict) -> dict:
     """Настройки из кабинета → проверенный словарь только известных ключей (остальное — по умолчанию)."""
     c: dict = {}
+    for key, allowed in (("strategy", ("legacy", "market_test")), ("market_top_period", ("7d", "today"))):
+        if key in raw:
+            if raw[key] not in allowed:
+                raise HTTPException(400, f"{key}: допустимы {', '.join(allowed)}")
+            c[key] = raw[key]
     if "mode" in raw:
         if raw["mode"] not in ("off", "advise", "auto"):
             raise HTTPException(400, "режим: off, advise или auto")
@@ -1006,6 +1424,12 @@ def clean_config(raw: dict) -> dict:
             raise HTTPException(400, "тип магазина: top или low")
         c["style"] = raw["style"]
     for key, lo, hi, name, integer, none in (
+            ("market_step", 0.01, 0.15, "Тест рынка: шаг, доля", False, False),
+            ("market_step_rub", 1, 3, "Тест рынка: шаг, ₽", True, False),
+            ("market_day_up", 0.01, 1, "Рынок: выше рабочей ставки не больше", False, False),
+            ("market_day_down", 0.01, 0.5, "Рынок: ниже рабочей ставки не больше", False, False),
+            ("market_day_floor_rub", 0, 3, "Рынок: минимум суточного коридора, ₽", True, False),
+            ("market_hold_minutes", 0, 1440, "Рынок: пауза, мин (0 — каждый полный обход)", True, False),
             ("profit_per_sale", 0, 5000, "Желаемая прибыль с продажи", True, False),
             ("daily_budget", 100, 1_000_000, "Бюджет в день", True, True),
             ("min_bid", 1, 1000, "Ставка от", True, True),
@@ -1030,6 +1454,8 @@ def clean_config(raw: dict) -> dict:
             ("window_days", 7, 60, "Окно, дней", True, False)):
         if key in raw:
             c[key] = _num(raw[key], lo, hi, name, integer, none)
+            if key in ("market_step_rub", "market_day_floor_rub") and (isinstance(raw[key], bool) or float(raw[key]) != c[key]):
+                raise HTTPException(400, f"{name}: нужно целое число рублей")
     if c.get("min_bid") and c.get("max_bid") and c["min_bid"] > c["max_bid"]:
         raise HTTPException(400, "«Ставка от» больше «Ставка до»")
     for key, name in (("up", "Поднимать"), ("down", "Снижать")):
