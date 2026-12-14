@@ -120,3 +120,37 @@ def waiting_from(answer: dict, n: int) -> tuple[list[int], str]:
 def live(candidates: list[tuple], now: datetime) -> list[tuple]:
     """Кто писал за последние ACTIVE — (магазин, чат, когда писал последний раз, …)."""
     return [c for c in candidates if c[2] and now - c[2] <= ACTIVE]
+
+
+# ---------- 14.12: письма Microsoft без кода, после которых учётку могут увести ----------
+# Разбор почты 01–14.12: №2043 — клиент добавил свою почту в защитные данные, №3240 — запущена замена всех защитных
+# данных на чужой gmail; бот такие письма только складывал. Леонид: «сначала алерт».
+SECURITY = (   # (признак в теме или тексте, что сказать Максу, откуда взять подробность)
+    (re.compile(r"(?i)replace all of the security info|заменить все сведения"),
+     "запущена ЗАМЕНА всех защитных данных — Microsoft выждет около 30 дней, и учётка уйдёт",
+     re.compile(r"(?i)with the following info:\s*(\S+?)\.?(?:\s|$)")),
+    (re.compile(r"(?i)security info was (?:recently )?added|сведения для защиты\w* .*добавлен"),
+     "в защитные данные добавили новую почту или телефон",
+     re.compile(r"(?i)added to the Microsoft account \S+\s*\n\s*(\S+)")),
+    (re.compile(r"(?i)password change|password for the Microsoft account .* was just changed|изменени\w* пароля|пароль .*изменен"),
+     "сменили пароль", None),
+    (re.compile(r"(?i)app\(s\) connected|connected to the Microsoft account|приложени\w* .*подключ"),
+     "подключили приложение",
+     re.compile(r"(?im)^\s*(.+?) connected to the Microsoft account")),
+)
+QUIET = re.compile(r"(?i)new sign-in detected|новый вход")   # входы с IP — пока только храним
+
+
+def security_event(sender: str, subject: str, text: str) -> str | None:
+    """Что случилось с учёткой — по-русски для Макса; None — письмо не про безопасность. Незнакомое письмо Microsoft без
+    кода — тоже событие (вдруг новый вид: восстановление, необычная активность), только про входы молчим."""
+    if "microsoft" not in (sender or "").lower():
+        return None
+    both = f"{subject}\n{text}"
+    for sign, what, detail in SECURITY:
+        if sign.search(both):
+            m = detail.search(text or "") if detail else None
+            return what + (f": {m.group(1).strip()}" if m else "")
+    if QUIET.search(both):
+        return None
+    return f"письмо Microsoft «{(subject or '').strip()[:120]}»"

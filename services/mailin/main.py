@@ -5,8 +5,8 @@
 домены — отказ (не пересылаем почту). Код из письма уходит в чат клиента этой учётки, с которым сейчас идёт переписка
 (Леонид: «с кем ведётся диалог сейчас») — клиент писал за последние 30 мин; нет такого — Максу в VK. Пишут сразу
 несколько клиентов учётки — кто ждёт код, DeepSeek решает по их переписке; ждут несколько — Максу (13.12). Письма без кода
-только хранятся (Леонид). Учётка — по адресу acc<номер>@… или по «резервной почте» в таблице учёток. Учёткам, которые
-добавят после запуска, с пустой резервной почтой бот сам ставит acc<номер>@MAIL_DOMAIN (Макс вписывает её в Microsoft).
+только хранятся (Леонид), кроме смены защитных данных, пароля и приложений — о них сразу алерт Максу (14.12). Учётка —
+по адресу acc<номер>@… или по «резервной почте» в таблице учёток. Учёткам, которые добавят после запуска, с пустой резервной почтой бот сам ставит acc<номер>@MAIL_DOMAIN (Макс вписывает её в Microsoft).
 
     python -m services.mailin.main"""
 import asyncio
@@ -85,12 +85,29 @@ async def take(db, rcpt: str, sender: str, subject: str, text: str, code: str | 
         rcpt, sender[:300], subject[:500], text[:20000], code, stock)
     log.info("письмо №%s на %s (учётка %s): %s%s", inbox_id, rcpt, stock, subject[:80], " — код" if code else "")
     if not code:
-        return   # без кода — только храним (Леонид 01.12)
+        event = logic.security_event(sender, subject, text)
+        if event:   # 14.12: смена защитных данных, пароля, приложения — Максу сразу (раньше только хранили)
+            try:    # письмо уже сохранено: сбой алерта не должен вернуть 451 — Microsoft прислал бы его ещё раз
+                await security_alert(db, inbox_id, stock, rcpt, event)
+            except Exception:
+                log.exception("письмо №%s: алерт о безопасности учётки %s не ушёл", inbox_id, stock)
+        return   # прочие письма без кода — только храним (Леонид 01.12)
     if not stock:
         await db.execute("UPDATE mail.inbox SET note='учётка не найдена' WHERE id=$1", inbox_id)
         await alerts.send_alert(db, f"🔑 Пришёл код {code} на {rcpt}, а учётки с такой резервной почтой нет в таблице.")
         return
     await deliver(db, inbox_id, stock, code)
+
+
+async def security_alert(db, inbox_id: int, stock: int | None, rcpt: str, event: str) -> None:
+    """Учётку могут увести: Максу — что случилось и чаты её клиентов (кто из них мог это сделать)."""
+    chats = [c[1] for c in await candidates(db, stock)] if stock else []
+    text = (f"🚨 Учётка {f'№{stock}' if stock else rcpt}: {event}.\n"
+            "Если это не Вы — зайдите в учётку (account.live.com → Безопасность) и уберите чужое."
+            + ("\nКлиенты учётки:\n" + "\n".join(alerts.chat_url(c) for c in chats) if chats else ""))
+    await alerts.send_alert(db, text[:3500])
+    await db.execute("UPDATE mail.inbox SET note=$2 WHERE id=$1", inbox_id, f"Максу в VK: {event}"[:500])
+    log.warning("письмо №%s, учётка %s: %s — Максу", inbox_id, stock, event)
 
 
 async def candidates(db, stock: int) -> list[tuple[str, str, datetime | None, int, int]]:

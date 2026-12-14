@@ -65,3 +65,62 @@ def test_wait_prompt_and_answer():
     assert logic.waiting_from({"waiting": ["b"], "why": "только что получил"}, 2) == ([1], "только что получил")
     assert logic.waiting_from({"waiting": ["A", "B", "Z", 5]}, 2)[0] == [0, 1]
     assert logic.waiting_from({}, 2) == ([], "")
+
+
+# ---------- 14.12: письма без кода, после которых учётку могут увести — алерт Максу ----------
+MS = "Microsoft account team <account-security-noreply@accountprotection.microsoft.com>"
+REPLACE = ("Someone started a process to replace all of the security info for the Microsoft account wm***@outlook.com "
+           "with the following info:skx@gmail.com.\nIf this was you, click https://account.live.com/Proofs/Manage")
+ADDED = ("Microsoft account\nSecurity info was added\nThe following security info was recently added to the Microsoft "
+         "account fq***@outlook.com\nx3x@mail.ru\nIf this was you, then you can safely ignore this email.")
+PASSWORD = "The password for the Microsoft account ab***@outlook.com was just changed.\nIf this was you, ignore."
+APP = "Ubisoft Club connected to the Microsoft account ab***@outlook.com\nIf you didn't grant this access, remove it."
+SIGNIN = "Country/region: Russia\nDate: 14/12/2026 17:13 (GMT)\nService: Xbox\nIP address: 1.2.3.4"
+
+
+def test_security_events_from_real_letters():
+    """Письма 04–13.12 из mail.inbox (адреса заменены)."""
+    ev = logic.security_event
+    assert ev(MS, "Microsoft account security info", REPLACE) == (
+        "запущена ЗАМЕНА всех защитных данных — Microsoft выждет около 30 дней, и учётка уйдёт: skx@gmail.com")
+    assert ev(MS, "Microsoft account security info was added", ADDED) == (
+        "в защитные данные добавили новую почту или телефон: x3x@mail.ru")
+    assert ev(MS, "Microsoft account password change", PASSWORD) == "сменили пароль"
+    assert ev(MS, "New app(s) connected to your Microsoft account", APP) == "подключили приложение: Ubisoft Club"
+
+
+def test_security_event_quiet_and_unknown():
+    ev = logic.security_event
+    assert ev(MS, "New sign-in detected for your Microsoft account", SIGNIN) is None   # входы — только храним
+    assert ev("redleon1996@gmail.com", "тема", "привет") is None                       # не Microsoft — молчим
+    assert ev(MS, "Unusual sign-in activity", "We detected something unusual") == (
+        "письмо Microsoft «Unusual sign-in activity»")                                 # незнакомое — тоже Максу
+
+
+def test_security_letter_alerts_owner(monkeypatch):
+    import asyncio
+    from services.mailin import main as M
+    from shared import alerts
+    sent, notes = [], []
+
+    class DB:
+        async def fetchval(self, sql, *a):
+            return 3240 if "sales.accounts" in sql else 77
+
+        async def execute(self, sql, *a):
+            notes.append(a)
+
+    async def cands(db, stock):
+        return [("2", "u2i-aaa", None, 1, 0), ("", "u2i-bbb", None, 1, 0)]
+
+    async def alert(db, text, *a, **k):
+        sent.append(text)
+    monkeypatch.setattr(M, "candidates", cands)
+    monkeypatch.setattr(alerts, "send_alert", alert)
+    asyncio.run(M.take(DB(), "acc3240@codes.podpiskatut.store", MS, "Microsoft account security info", REPLACE, None))
+    assert len(sent) == 1 and "Учётка №3240: запущена ЗАМЕНА" in sent[0] and "skx@gmail.com" in sent[0]
+    assert "u2i-aaa" in sent[0] and "u2i-bbb" in sent[0]
+    assert notes and notes[-1][1].startswith("Максу в VK: запущена ЗАМЕНА")
+    sent.clear()
+    asyncio.run(M.take(DB(), "acc3240@codes.podpiskatut.store", MS, "New sign-in detected", SIGNIN, None))
+    assert not sent
