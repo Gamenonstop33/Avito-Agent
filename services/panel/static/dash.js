@@ -5,7 +5,8 @@ const SHOP_COLOR = { "GameNonStop": "s1", "PREMIUM MARKET": "s2" };
 const PAY_COLOR = { "Перевод": "s1", "ИП": "s2", "Крипта (Platega)": "s3" };
 const RANGES = [["7", "7 дней"], ["30", "30 дней"], ["90", "90 дней"], ["365", "Год"], ["month", "Этот месяц"], ["prev", "Прошлый месяц"]];
 
-const DASH = loadPref("panel-dash", { range: "30", shop: "", line: "" });   // line (14.12): "" — всё, subs — подписки, games — игры
+const DASH = loadPref("panel-dash", { range: "30", shop: "" });
+// line (14.12): subs — подписки, games — игры, "" — всё; при открытии дашборда — всегда подписки (Леонид 15.12)
 function loadPref(key, def) { try { return { ...def, ...JSON.parse(localStorage.getItem(key) || "{}") }; } catch { return def; } }
 function savePref(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch {} }
 
@@ -28,7 +29,7 @@ function bucketLabel(t, unit, long) {
 }
 // подписки и игры раздельно (14.12): игры — допродажа в чатах подписок, реклама и свои расходы — на подписках
 function lineFilter(cur, onPick, lines) {
-  return h("div", { class: "seg" }, [["", "Подписки и игры"], ...Object.entries(lines)].map(([v, l]) =>
+  return h("div", { class: "seg" }, [...Object.entries(lines), ["", "Подписки и игры"]].map(([v, l]) =>
     h("button", { class: v === cur ? "on" : "", onclick: () => onPick(v) }, l)));
 }
 function shopFilter(cur, onPick, shops) {
@@ -37,6 +38,7 @@ function shopFilter(cur, onPick, shops) {
 }
 
 function dashView() {
+  DASH.line = "subs";
   const page = h("div", { class: "page wide" });
   const body = h("div", { class: "dash-body" }, h("div", { class: "empty" }, "Считаю…"));
   const dates = h("span", { class: "dates" });
@@ -57,7 +59,8 @@ function dashView() {
     h("div", { class: "filters" }, ranges, custom, shopBox, lineBox), body);
 
   async function load() {
-    savePref("panel-dash", DASH);
+    const { line: _, ...keep } = DASH;   // разрез не запоминаем — открываем всегда подписки
+    savePref("panel-dash", keep);
     const [a, b] = rangeDates(DASH.range);
     body.classList.add("loading");
     let data, sum, hours = null;
