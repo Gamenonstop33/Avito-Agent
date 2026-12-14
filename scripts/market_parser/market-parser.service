@@ -1,0 +1,13 @@
+[Unit]
+Description=Парсер выдачи Avito → кабинет Макса (scripts/market_parser)
+After=market-browser.service
+Requires=market-browser.service
+
+[Service]
+WorkingDirectory=/root/parser
+ExecStart=/usr/bin/python3 /root/parser/runner.py
+Restart=always
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target

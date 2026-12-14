@@ -1,0 +1,12 @@
+[Unit]
+Description=Виртуальный экран и браузер парсера выдачи Avito
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/root/parser
+ExecStart=/bin/sh /root/parser/start.sh
+
+[Install]
+WantedBy=multi-user.target
