@@ -48,3 +48,20 @@ def test_pick_chat_who_writes_more():
          ("", "u2i-c", NOW - timedelta(minutes=40), 9)]     # писал много, но не в эти полчаса
     assert logic.pick_chat(c, NOW) == ("2", "u2i-b")
     assert "4821736" in logic.code_message("4821736")
+
+
+def test_wait_prompt_and_answer():
+    """13.12: что видит DeepSeek — факты по учётке и переписка каждого клиента за час."""
+    now = NOW
+    chats = [{"msgs": [(now - timedelta(minutes=5), "owner", "text", "Дело просто в интернете"),
+                       (now - timedelta(minutes=4), "client", "image", None)],
+              "got": now - timedelta(minutes=56), "code_sent": now - timedelta(minutes=48), "wait": None},
+             {"msgs": [(now - timedelta(minutes=9), "bot", "text", "Логин: x@y.z\nПароль: y37zQ")],
+              "got": now - timedelta(minutes=9), "code_sent": None, "wait": now - timedelta(minutes=1)}]
+    p = logic.wait_prompt(chats, now)
+    assert "Клиент A: получил эту учётку 56 мин назад; код по этой учётке ему уже пересылали 48 мин назад" in p
+    assert "клиент: [фото]" in p and "продавец: Дело просто в интернете" in p
+    assert "Клиент B:" in p and "ещё не пересылали" in p and "написал «код»" in p and "y37zQ" not in p and "Пароль: ***" in p
+    assert logic.waiting_from({"waiting": ["b"], "why": "только что получил"}, 2) == ([1], "только что получил")
+    assert logic.waiting_from({"waiting": ["A", "B", "Z", 5]}, 2)[0] == [0, 1]
+    assert logic.waiting_from({}, 2) == ([], "")

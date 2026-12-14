@@ -3,12 +3,14 @@
 
 Почта домена MAIL_DOMAIN (MX → этот сервер, порт 25 → контейнер MAIL_PORT) принимается и хранится в mail.inbox; чужие
 домены — отказ (не пересылаем почту). Код из письма уходит в чат клиента этой учётки, с которым сейчас идёт переписка
-(Леонид: «с кем ведётся диалог сейчас») — клиент писал за последние 30 мин; нет такого — Максу в VK. Письма без кода
+(Леонид: «с кем ведётся диалог сейчас») — клиент писал за последние 30 мин; нет такого — Максу в VK. Пишут сразу
+несколько клиентов учётки — кто ждёт код, DeepSeek решает по их переписке; ждут несколько — Максу (13.12). Письма без кода
 только хранятся (Леонид). Учётка — по адресу acc<номер>@… или по «резервной почте» в таблице учёток. Учёткам, которые
 добавят после запуска, с пустой резервной почтой бот сам ставит acc<номер>@MAIL_DOMAIN (Макс вписывает её в Microsoft).
 
     python -m services.mailin.main"""
 import asyncio
+import json
 import logging
 from datetime import datetime, timezone
 
@@ -18,6 +20,7 @@ from services.mailin import logic
 from shared import alerts
 from shared.config import env
 from shared.db import connect, single_instance
+from shared.llm import LLM
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("mailin")
@@ -152,30 +155,103 @@ async def wait_active(db, inbox_id: int, stock: int, code: str, wait: float, ret
 
 
 async def send_to_active(db, inbox_id: int, stock: int, code: str) -> bool:
+    """True — код ушёл клиенту или Максу; False — пока некому, ждём."""
     cands = await candidates(db, stock)
-    pick = logic.pick_chat([(ns, chat, last, n) for ns, chat, last, _, n in cands], datetime.now(timezone.utc))
+    now = datetime.now(timezone.utc)
+    alive = logic.live([(ns, chat, last, n) for ns, chat, last, _, n in cands], now)
+    if len(alive) >= 2:
+        return await by_context(db, inbox_id, stock, code, cands, alive, now)
+    pick = logic.pick_chat([(ns, chat, last, n) for ns, chat, last, _, n in cands], now)
     if not pick:
         return False
-    ns, chat = pick
-    account = next(a for n, c, _, a, _ in cands if n == ns and c == chat)
-    await db.execute(f"INSERT INTO gateway{ns}.outbox (account_id, chat_id, text) VALUES ($1,$2,$3)",
-                     account, chat, logic.code_message(code))
-    await db.execute("UPDATE mail.inbox SET sent_ns=$2, sent_chat=$3, sent_at=now() WHERE id=$1", inbox_id, ns, chat)
-    log.info("код по учётке %s — в чат %s (магазин %r)", stock, chat, ns)
+    await send_code(db, inbox_id, stock, code, cands, *pick)
     return True
 
 
-async def to_owner(db, inbox_id: int, stock: int, code: str, cands: list) -> None:
+async def send_code(db, inbox_id: int, stock: int, code: str, cands: list, ns: str, chat: str, why: str = "") -> None:
+    _asked.pop(inbox_id, None)
+    account = next(a for n, c, _, a, _ in cands if n == ns and c == chat)
+    await db.execute(f"INSERT INTO gateway{ns}.outbox (account_id, chat_id, text) VALUES ($1,$2,$3)",
+                     account, chat, logic.code_message(code))
+    await db.execute("UPDATE mail.inbox SET sent_ns=$2, sent_chat=$3, sent_at=now(), note=$4 WHERE id=$1",
+                     inbox_id, ns, chat, f"DeepSeek: {why}"[:500] if why else None)
+    log.info("код по учётке %s — в чат %s (магазин %r)%s", stock, chat, ns, f": {why}" if why else "")
+
+
+_llm: LLM | None = None
+_asked: dict = {}   # письмо → (подпись переписки, кто ждёт, почему): пока никто не написал нового — повторно не спрашиваем
+
+
+async def chat_context(db, ns: str, chat: str, stock: int, now: datetime) -> dict:
+    msgs = await db.fetch(f"SELECT created_at, origin, type, text FROM gateway{ns}.messages WHERE chat_id=$1 "
+                          "AND created_at > $2 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 25",
+                          chat, now - logic.HISTORY)
+    return {"msgs": [(m["created_at"], m["origin"], m["type"], m["text"]) for m in reversed(msgs)],
+            "got": await db.fetchval(f"SELECT max(paid_at) FROM sales{ns}.orders WHERE chat_id=$1 AND stock_id=$2 "
+                                     "AND status='paid'", chat, stock),
+            "code_sent": await db.fetchval("SELECT max(sent_at) FROM mail.inbox WHERE stock_id=$1 AND sent_ns=$2 "
+                                           "AND sent_chat=$3", stock, ns, chat),
+            "wait": await db.fetchval(f"SELECT code_wait_at FROM dialog{ns}.chats WHERE chat_id=$1 "
+                                      "AND code_wait_at > now() - interval '1 hour'", chat)}
+
+
+async def ask_waiting(chats: list[dict], now: datetime) -> tuple[list[int], str]:
+    global _llm
+    _llm = _llm or LLM(timeout=20, tries=1, backup=True)
+    answer = json.loads(await _llm.chat([{"role": "system", "content": logic.WAIT_SYSTEM},
+                                         {"role": "user", "content": logic.wait_prompt(chats, now)}],
+                                        json_mode=True, temperature=0, max_tokens=300))
+    return logic.waiting_from(answer, len(chats))
+
+
+async def by_context(db, inbox_id: int, stock: int, code: str, cands: list, alive: list, now: datetime) -> bool:
+    """Пишут сразу несколько клиентов учётки: ждёт один — ему, несколько — Максу, никто — ждём (вдруг сейчас напишет
+    «код»; через WAIT — Максу). DeepSeek не ответил — сразу Максу: код живёт недолго."""
+    sig = tuple(sorted((ns, chat, last) for ns, chat, last, _ in alive))
+    prev = _asked.get(inbox_id)
+    if prev and prev[0] == sig:
+        waiting, why = prev[1], prev[2]
+    else:
+        try:
+            waiting, why = await ask_waiting([await chat_context(db, ns, chat, stock, now) for ns, chat, _, _ in alive],
+                                             now)
+        except Exception as e:
+            log.exception("код по учётке %s: DeepSeek не разобрал переписку", stock)
+            await to_owner(db, inbox_id, stock, code, cands, why=f"Пишут сразу {len(alive)} клиента учётки, а разобрать "
+                           f"переписку не вышло ({type(e).__name__})", chats=[c[1] for c in alive])
+            return True
+        _asked[inbox_id] = (sig, waiting, why)
+        log.info("код по учётке %s: пишут %d, ждут %s — %s", stock, len(alive),
+                 [alive[i][1] for i in waiting] or "никто", why)
+    if len(waiting) == 1:
+        ns, chat = alive[waiting[0]][:2]
+        await send_code(db, inbox_id, stock, code, cands, ns, chat, why)
+        return True
+    if waiting:
+        await to_owner(db, inbox_id, stock, code, cands, why=f"Код ждут сразу {len(waiting)} клиента учётки ({why})",
+                       chats=[alive[i][1] for i in waiting])
+        return True
+    return False
+
+
+async def to_owner(db, inbox_id: int, stock: int, code: str, cands: list, why: str = "",
+                   chats: list[str] | None = None) -> None:
+    """why — почему не отдали сами (ждут несколько / DeepSeek не ответил / никто не ждёт); chats — чьи ссылки дать."""
+    asked = _asked.pop(inbox_id, None)
+    if not why and asked:   # ждали WAIT: писали несколько, но по переписке код никто не ждал
+        why = f"Пишут несколько клиентов учётки, но по переписке код никто не ждёт ({asked[2]})"
     if not cands:   # новая учётка: Макс добавляет резервную почту, Microsoft прислал код подтверждения
         text = (f"🔑 Код для учётки №{stock}: {code}\nКлиентов на ней нет — наверное, вы её настраиваете "
                 "(добавляете резервную почту).")
     else:
-        links = "\n".join(alerts.chat_url(chat) for _, chat, _, _, _ in cands)
-        text = (f"🔑 Код для учётки №{stock}: {code}\nНикто из её клиентов не писал в чат за последние 30 мин — "
-                f"передайте код сами.\n{links}")
-    await alerts.send_alert(db, text)
-    await db.execute("UPDATE mail.inbox SET note='Максу в VK' WHERE id=$1", inbox_id)
-    log.info("код по учётке %s — Максу: активного чата нет (%d чатов)", stock, len(cands))
+        links = "\n".join(alerts.chat_url(chat) for chat in (chats or [c[1] for c in cands]))
+        text = (f"🔑 Код для учётки №{stock}: {code}\n"
+                + (why or "Никто из её клиентов не писал в чат за последние 30 мин")
+                + f" — передайте код сами.\n{links}")
+    await alerts.send_alert(db, text[:3500])
+    await db.execute("UPDATE mail.inbox SET note=$2 WHERE id=$1", inbox_id, ("Максу в VK: " + why if why else
+                                                                             "Максу в VK")[:500])
+    log.info("код по учётке %s — Максу: %s (%d чатов)", stock, why or "активного чата нет", len(cands))
 
 
 async def fill_addresses(db) -> None:

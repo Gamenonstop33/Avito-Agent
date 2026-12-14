@@ -53,12 +53,70 @@ def pick_chat(candidates: list[tuple[str, str, datetime | None, int]], now: date
     """candidates — (магазин, чат, когда клиент писал последний раз, сколько сообщений написал за ACTIVE).
     Код — клиенту, который писал за последние ACTIVE, а из таких — тому, кто писал чаще; поровну — кто последним
     (02.12, Леонид: «код приходит тому, кто писал последние полчаса, и чаще»)."""
-    live = [c for c in candidates if c[2] and now - c[2] <= ACTIVE]
-    if not live:
+    alive = live(candidates, now)
+    if not alive:
         return None
-    best = max(live, key=lambda c: (c[3], c[2]))
+    best = max(alive, key=lambda c: (c[3], c[2]))
     return best[0], best[1]
 
 
 def code_message(code: str) -> str:
     return f"Код подтверждения: {code}\nВведите его на консоли (или там, где его просят)."
+
+
+# ---------- 13.12: клиентов учётки пишут сразу несколько — кто ждёт код, решает DeepSeek по переписке ----------
+# Случай №3297: место 1 купили в 12:14, место 2 — в 13:01; код в 13:10 ушёл первому — он переписывался с Максом чаще,
+# хотя свой код уже получил в 12:22. Леонид: «понимать, кто код ждёт, а кто нет; если оба ждут — Максу».
+HISTORY = timedelta(hours=1)   # переписка каждого чата за этот час
+WAIT_SYSTEM = (
+    "Ты помогаешь магазину подписок Xbox Game Pass. Клиенту выдают общую учётку Microsoft (логин и пароль), на одной "
+    "учётке бывает несколько клиентов. При входе Microsoft присылает код на почту учётки, и этот код нужно переслать "
+    "в чат тому клиенту, который прямо сейчас входит в учётку и ждёт код.\n"
+    "Тебе дают переписку нескольких клиентов ОДНОЙ учётки за последний час (бот и продавец — со стороны магазина) и "
+    "факты по каждому. Определи, кто из них СЕЙЧАС ждёт код входа: только что получил логин и пароль и входит, написал "
+    "«код», пишет, что консоль или сайт просит код, ввёл почту и пароль, спрашивает, куда придёт код, и т. п.\n"
+    "НЕ ждёт: уже вошёл и пишет о другом (игры, интернет, профиль, настройки консоли), ещё не оплатил, уже получил код "
+    "и после этого пишет не про вход, разговор давно затих.\n"
+    'Ответь только JSON: {"waiting": ["A"], "why": "коротко по-русски, почему"}. В waiting — метки всех, кто ждёт '
+    "код: может быть пусто, одна или несколько.")
+LABELS = "ABCDEFGH"
+WHO = {"client": "клиент", "bot": "бот", "owner": "продавец", "system": "система"}
+SECRET = re.compile(r"(?i)(пароль|password)(\s*:?\s*)\S+")   # пароль учётки из выдачи в DeepSeek не шлём
+
+
+def _ago(t: datetime | None, now: datetime) -> str:
+    return f"{max(0, int((now - t).total_seconds() // 60))} мин назад" if t else ""
+
+
+def wait_prompt(chats: list[dict], now: datetime) -> str:
+    """chats — [{msgs: [(когда, origin, type, text)], got, code_sent, wait}] в порядке меток A, B, …
+    got — когда клиент получил эту учётку, code_sent — когда ему уже пересылали код по ней, wait — когда бот
+    пообещал прислать код («код придёт сюда» в ответ на «код»)."""
+    parts = ["Пришёл код входа на учётку."]
+    for label, c in zip(LABELS, chats):
+        facts = []
+        if c.get("got"):
+            facts.append(f"получил эту учётку {_ago(c['got'], now)}")
+        facts.append(f"код по этой учётке ему уже пересылали {_ago(c['code_sent'], now)}" if c.get("code_sent")
+                     else "кода по этой учётке ему ещё не пересылали")
+        if c.get("wait"):
+            facts.append(f"{_ago(c['wait'], now)} написал «код», бот ответил, что код придёт в чат")
+        lines = []
+        for at, origin, kind, text in c["msgs"]:
+            body = (" ".join(SECRET.sub(r"\1\2***", text or "").split())[:300]
+                    or f"[{'фото' if kind == 'image' else kind or 'вложение'}]")
+            lines.append(f"  {_ago(at, now)} · {WHO.get(origin, origin)}: {body}")
+        parts.append(f"\nКлиент {label}: " + "; ".join(facts) + ".\nПереписка:\n"
+                     + ("\n".join(lines) if lines else "  (за час сообщений нет)"))
+    return "\n".join(parts)
+
+
+def waiting_from(answer: dict, n: int) -> tuple[list[int], str]:
+    """Ответ DeepSeek → номера ждущих (0 — A) и почему. Мусор в ответе — пропускаем."""
+    labels = {x.strip().upper() for x in (answer.get("waiting") or []) if isinstance(x, str)}
+    return [i for i, label in enumerate(LABELS[:n]) if label in labels], str(answer.get("why") or "")[:300]
+
+
+def live(candidates: list[tuple], now: datetime) -> list[tuple]:
+    """Кто писал за последние ACTIVE — (магазин, чат, когда писал последний раз, …)."""
+    return [c for c in candidates if c[2] and now - c[2] <= ACTIVE]
