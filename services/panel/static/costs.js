@@ -26,7 +26,7 @@ function costsView() {
 
 function expenseForm(d, reload) {
   const err = h("div", { class: "err", hidden: true });
-  const f = h("form", { class: "card", autocomplete: "off" }, h("h3", {}, "Внести расход"), h("div", { class: "card-hint" }, "только то, что кабинет не считает сам: авитологи, подарочные игры, сервисы, зарплата и т.п. Деньги от Димана — статья «Компенсация от Димана», она уменьшает расходы. Рекламу Avito, закупку учёток, игр и личных, налог 6% и эквайринг 0,7% вносить не нужно"),
+  const f = h("form", { class: "card", autocomplete: "off" }, h("h3", {}, "Внести расход"), h("div", { class: "card-hint" }, "только то, что кабинет не считает сам: авитологи, подарочные игры, сервисы, зарплата и т.п. Рекламу Avito, закупку учёток, игр и личных, налог 6% и эквайринг 0,7% вносить не нужно"),
     h("div", { class: "form-row" },
       h("label", {}, "Дата", h("input", { type: "date", name: "day", required: true, value: iso(mskToday()) })),
       h("label", {}, "Сумма, ₽", h("input", { type: "number", name: "amount", min: "1", step: "0.01", required: true, inputmode: "decimal" })),

@@ -2,7 +2,8 @@
 "use strict";
 
 const TERMS = Array.from({ length: 12 }, (_, i) => String(i + 1));
-const BASIS = ["", "продажа", "замена", "диман", "без оплаты"];   // основание места (06.12): пусто — продажа
+const BASIS = ["", "продажа", "замена", "без оплаты"];   // основание места (06.12): пусто — продажа
+const OLD_BASIS = "диман";   // 14.12: только у старых мест (Димана больше не подключаем), новым не ставим
 // колонка → заголовок, тип правки (нет — только чтение), группа шапки
 const ACC_COLS = [
   ["id", "№", null, ""],
@@ -112,7 +113,7 @@ function edit(r, k, type, td) {
   if (td.querySelector("input,select")) return;
   let el;
   if (type === "term" || type === "platform" || type === "basis") {
-    const opts = type === "term" ? TERMS : type === "basis" ? BASIS : ["консоль", "пк"];
+    const opts = type === "term" ? TERMS : type === "basis" ? (r[k] === OLD_BASIS ? [...BASIS, OLD_BASIS] : BASIS) : ["консоль", "пк"];
     el = h("select", {}, opts.map((v) => h("option", { value: v, selected: String(r[k] ?? "") === v }, v || "—")));
   } else {
     el = h("input", { type: type === "date" ? "date" : type === "int" ? "number" : "text", value: r[k] ?? "", min: type === "int" ? 1 : null });

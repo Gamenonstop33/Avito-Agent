@@ -138,7 +138,8 @@ def test_three_figures():
 
 def test_term_rule_and_not_other():
     assert "ARRAY[2, 4, 6, 10]" in analytics._TERM and "{m}" in analytics._TERM
-    assert "2026-12-01" in analytics.NOT_OTHER and analytics.COMP in analytics.CATEGORIES
+    assert "2026-12-01" in analytics.NOT_OTHER and analytics.COMP in analytics.INCOME
+    assert analytics.COMP not in analytics.CATEGORIES   # 14.12: Димана из выбора статей убрали
     assert "crm2.game_sales" in analytics.SCHEMA and "crm.game_sales" in analytics.SCHEMA
 
 

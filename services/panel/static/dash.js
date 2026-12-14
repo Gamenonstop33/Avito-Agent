@@ -132,7 +132,7 @@ function renderDash(body, d, summary, hours) {
     tile("Чистая прибыль", "учётки — сразу на весь проданный срок; только её можно забирать себе и вкладывать в рекламу", t.net, p.net, rub, k(1),
       t.net_margin != null ? `с каждых 100 ₽ остаётся ${Math.round(t.net_margin * 100)} ₽ (было ${p.net_margin != null ? Math.round(p.net_margin * 100) : "—"} ₽)` : ""),
     h("a", { class: "tile tile-link", href: "#/repl" }, h("div", { class: "tl" }, "Долг клиентам — сейчас"),
-      h("div", { class: "th2 muted" }, "оплаченные месяцы, которые ещё не выдали — все клиенты, оба магазина; места Димана не входят"),
+      h("div", { class: "th2 muted" }, "оплаченные месяцы, которые ещё не выдали — все клиенты, оба магазина"),
       h("div", { class: "tpair" }, h("div", {}, h("div", { class: "tcap" }, "сейчас"), h("div", { class: "tv" }, rub(dt.amount)))),
       h("div", { class: "tc" }, dt.overdue ? h("span", { class: "delta bad" }, `нужна замена сейчас: ${num(dt.overdue)}`) : ""),
       h("div", { class: "tx muted" }, `${num(dt.months)} мес у ${num(dt.clients)} клиентов · за 7 дней кончится ${num(dt.week)} · ` +
