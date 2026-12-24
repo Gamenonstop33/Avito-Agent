@@ -266,6 +266,11 @@ class Item:
     test: bool = False                      # … тестовое: в полупустой выдаче тянем к топ-4 (Макс 11.12)
     views_today: int | None = None
     contacts_today: int | None = None
+    contacts7: int | None = None            # 23.12 (ТЗ стр. 9): контакты за 7 полных дней — «стабильное» объявление
+    contact_days7: int | None = None        # … в скольких днях были контакты
+    cpl7: float | None = None               # … цена контакта за 7 полных дней, ₽
+    cpl_cap: float | None = None            # … потолок цены контакта: (маржа с продажи − прибыль) × доля оплат от контактов
+    changes_today: int = 0                  # … смен ставки биддером за сутки МСК
 
 
 @dataclass
@@ -291,6 +296,8 @@ class Ctx:
     economic_evidence: bool = False
     market_demand: dict = field(default_factory=dict)   # 11.12: спрос рынка (bidder_market.market_state)
     market_share: dict = field(default_factory=dict)    # … наши просмотры против рынка (bidder_market.shop_share)
+    contact_conv: float | None = None   # 23.12: доля контактов, которые заканчиваются оплатой (за окно)
+    cpl_cap: float | None = None        # … потолок цены контакта магазина при желаемой прибыли с продажи
 
 
 @dataclass
@@ -634,9 +641,13 @@ async def context(d, shop: str, cfg: dict, now: datetime, market_round_at: datet
     since = today - timedelta(days=cfg["window_days"])
     sales = {r["item_id"]: r for r in await d.fetch(net_sales_sql(shop), shop, since, today, list(TAX_PAY), TAX_RATE)}
     vrows = await d.fetch(
-        "SELECT item_id, sum(views) AS v, sum(spend_kop) / 100.0 AS sp FROM panel.avito_items_daily "
+        "SELECT item_id, sum(views) AS v, sum(contacts) AS c, sum(spend_kop) / 100.0 AS sp FROM panel.avito_items_daily "
         "WHERE shop=$1 AND day >= $2 AND day < $3 GROUP BY 1", shop, since, today)
     views = {r["item_id"]: r["v"] for r in vrows}
+    # 23.12: доля контактов, которые заканчиваются оплатой. Продаж объявления — не больше его контактов: постоянные
+    # клиенты пишут в старый чат (PREMIUM 7887191944: 13 контактов, 25 продаж) и иначе завышают долю
+    contacts_all = sum(int(r["c"] or 0) for r in vrows)
+    paid_contacts = sum(min(sales[r["item_id"]]["n"], int(r["c"] or 0)) for r in vrows if r["item_id"] in sales)
     spend_all = sum(float(r["sp"] or 0) for r in vrows)
     sales30 = {r["item_id"]: r["n"] for r in await d.fetch(
         "SELECT item_id, count(*) AS n FROM panel.sales WHERE shop=$1 AND item_id > 0 AND day >= $2 AND day < $3 GROUP BY 1",
@@ -732,13 +743,50 @@ async def context(d, shop: str, cfg: dict, now: datetime, market_round_at: datet
               cash=await d.fetchval("SELECT cpa FROM panel.avito_balance WHERE shop=$1 AND cpa IS NOT NULL "
                                     "AND at > $2::timestamptz - interval '30 minutes' ORDER BY at DESC LIMIT 1", shop, now),
               kind_margin=kind_margin, kind_conv=kind_conv,
-              views_base=vb_all / POS_BASE_DAYS if vb_all else None, views_now=vn_all / POS_DAYS if vb_all else None)
+              views_base=vb_all / POS_BASE_DAYS if vb_all else None, views_now=vn_all / POS_DAYS if vb_all else None,
+              contact_conv=paid_contacts / contacts_all if contacts_all >= 50 and paid_contacts >= 5 else None)
+    if ctx.contact_conv is not None:
+        ctx.cpl_cap = round(max(0.0, (ctx.shop_margin - cfg["profit_per_sale"]) * ctx.contact_conv), 2)
     if ctx.cash is not None:
         ctx.cash = float(ctx.cash)
     if cfg.get("strategy") == "market_test":
         await market_context(d, shop, cfg, now, ctx, items, last, manual, market_round_at)
         ctx.economic_evidence = n_all >= 3 and v_all >= 50
     return ctx, items
+
+
+def _when(value) -> datetime | None:
+    if isinstance(value, datetime):
+        return value
+    try:
+        return datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+
+
+LEVEL_HISTORY = """
+SELECT DISTINCT ON (r) r, level FROM (
+  SELECT id, ctx->'market_demand'->>'round_at' AS r, ctx->'market_demand'->>'level' AS level FROM panel.bidder_runs
+   WHERE shop=$1 AND at > $2::timestamptz - interval '4 hours' AND ctx->'market_demand'->>'ready' = 'true') x
+ ORDER BY r, id DESC"""
+
+
+async def level_history(d, shop: str, demand: dict) -> list[str]:
+    """23.12 (ТЗ стр. 9): уровни спроса прошлых полных обходов магазина, свежие первыми, пока обходы идут без разрыва
+    больше CONFIRM_GAP. Пишутся только в режимах «советует» и «работает» (panel.bidder_runs)."""
+    from services.panel.bidder_market_rules import CONFIRM_GAP
+    cur = _when(demand.get("round_at"))
+    if cur is None:
+        return []
+    past = sorted(((t, r["level"]) for r in await d.fetch(LEVEL_HISTORY, shop, cur)
+                   if (t := _when(r["r"])) is not None and t < cur), key=lambda x: x[0], reverse=True)
+    out, prev = [], cur
+    for t, level in past:
+        if prev - t > CONFIRM_GAP:
+            break
+        out.append(level)
+        prev = t
+    return out
 
 
 async def market_context(d, shop, cfg, now, ctx, items, last, manual, market_round_at=None) -> None:
@@ -771,21 +819,47 @@ async def market_context(d, shop, cfg, now, ctx, items, last, manual, market_rou
     ranked = sorted((it for it in items if it.item_id not in protection["ids"] and it.mode == "manual"
                      and it.item_id not in excluded and sold.get(it.item_id) and sold[it.item_id]["s30"] >= 2),
                     key=lambda it: (-sold[it.item_id]["s30"], -sold[it.item_id]["s60"], it.item_id))
+    # 24.12, пилот по ТЗ (раздел 13, Леонид: «оставляй по тз»): ведёт только market_only; остальные — как не в топе:
+    # сдвинутую биддером ставку один раз возвращает к рабочей и дальше не трогает
+    only = set(cfg.get("market_only") or [])
+    if only:
+        ranked = [it for it in ranked if it.item_id in only]
     top_n = int(setting(cfg, "market_top_n"))
     top = {it.item_id: n + 1 for n, it in enumerate(ranked[:top_n])}
     hot_n, pace = int(setting(cfg, "market_hot_sales7")), setting(cfg, "market_hot_pace")
     is_hot = lambda s: bool(s) and s["s7"] >= hot_n and s["s7"] >= pace * s["s30"]
     today = {r["item_id"]: r for r in await d.fetch(
         "SELECT item_id, views, contacts FROM panel.avito_items_daily WHERE shop=$1 AND day=$2", shop, now.date())}
+    # 23.12 (ТЗ стр. 9, архив Макса): контакты за 7 полных дней, смены биддером за сутки МСК, история уровня спроса
+    week = {r["item_id"]: r for r in await d.fetch(
+        "SELECT item_id, sum(contacts) AS c, count(*) FILTER (WHERE contacts > 0) AS days, sum(spend_kop) / 100.0 AS sp "
+        "FROM panel.avito_items_daily WHERE shop=$1 AND day >= $2::date - 7 AND day < $2::date GROUP BY 1", shop, now.date())}
+    changed = {r["item_id"]: r["n"] for r in await d.fetch(
+        "SELECT item_id, count(*) AS n FROM panel.bidder_log WHERE shop=$1 AND ok AND NOT rollback AND at >= $2 GROUP BY 1",
+        shop, datetime.combine(now.date(), datetime.min.time(), MSK))}
+    if demand.get("ready"):
+        demand["history"] = await level_history(d, shop, demand)
+    for it in items:
+        wk = week.get(it.item_id)
+        it.contacts7 = int(wk["c"] or 0) if wk else 0
+        it.contact_days7 = int(wk["days"] or 0) if wk else 0
+        it.cpl7 = round(float(wk["sp"] or 0) / it.contacts7, 2) if wk and it.contacts7 else None
+        it.changes_today = changed.get(it.item_id, 0)
+        if ctx.contact_conv is not None:
+            per_sale = it.margin / it.sales if it.sales >= 3 else ctx.kind_margin.get(it.kind, ctx.shop_margin)
+            it.cpl_cap = round(max(0.0, (per_sale - cfg["profit_per_sale"]) * ctx.contact_conv), 2)
     for it in items:
         s = sold.get(it.item_id)
-        it.hot = it.item_id not in protection["ids"] and it.item_id not in excluded and is_hot(s)
+        it.hot = it.item_id not in protection["ids"] and it.item_id not in excluded and is_hot(s) \
+            and (not only or it.item_id in only)
         if it.item_id in top:
-            it.core, it.core_why = True, f"топ-{top[it.item_id]} по продажам ({s['s30']} за 30 дн.)"
+            it.core, it.core_why = True, ("пилот по ТЗ, " if only else "") + f"топ-{top[it.item_id]} по продажам ({s['s30']} за 30 дн.)"
             if it.hot:
                 it.core_why += f", «стрельнуло»: {s['s7']} за 7 дн."
         elif it.hot:
-            it.core, it.core_why = True, f"«стрельнуло»: {s['s7']} продаж за 7 дн. (за 30 — {s['s30']})"
+            it.core, it.core_why = True, ("пилот по ТЗ, " if only else "") + f"«стрельнуло»: {s['s7']} продаж за 7 дн. (за 30 — {s['s30']})"
+        elif it.item_id in only and it.mode == "manual" and it.item_id not in protection["ids"] and it.item_id not in excluded:
+            it.core, it.core_why = True, f"пилот по ТЗ ({s['s30'] if s else 0} продаж за 30 дн.)"
         w = work.get(it.item_id)
         it.working = float(w["bid"]) if w else None
         lg = last.get(it.item_id)
@@ -860,7 +934,11 @@ async def plan(d, shop: str, now: datetime | None = None, market_round_at: datet
     delta = sum(x.views / days * ((x.new_bid or 0) - (x.bid or 0)) for x in out if x.action in ("up", "down"))
     order = {"up": 0, "down": 1, "keep": 2, "skip": 3}
     out.sort(key=lambda x: (order[x.action], -x.views))
-    return {"shop": shop, "cfg": cfg, "ctx": asdict(ctx) | {"now": now.isoformat()},
+    rules = {}
+    if cfg.get("strategy") == "market_test":     # действующие правила рынка (свои или по умолчанию) — для кабинета
+        from services.panel.bidder_market_rules import MARKET_DEFAULTS, setting
+        rules = {k: setting(cfg, k) for k in MARKET_DEFAULTS}
+    return {"shop": shop, "cfg": cfg, "rules": rules, "ctx": asdict(ctx) | {"now": now.isoformat()},
             "counts": {k: sum(1 for x in out if x.action == k) for k in order}, "spend_delta_day": round(delta, 2),
             "live": live(), "items": [asdict(x) for x in out], "lost": lost}
 
@@ -1356,8 +1434,27 @@ async def preview(shop: str = "", u=Depends(user), d=Depends(db)):
     out = []
     for s in shops:
         p = await plan(d, s)
-        out.append(p | {"saved": meta.get(s)})
+        out.append(p | {"saved": meta.get(s), "health": await health(d, s)})
     return {"shops": out, "log": await journal(d, shop or None)}
+
+
+HEALTH = """
+SELECT max(at) AS run_at, max(at) FILTER (WHERE sent > 0) AS sent_at,
+       coalesce(sum(failed) FILTER (WHERE at > now() - interval '3 hours'), 0)::int AS failed_3h,
+       (SELECT max(at) FROM panel.bidder_log WHERE shop=$1 AND NOT ok) AS error_at,
+       (SELECT error FROM panel.bidder_log WHERE shop=$1 AND NOT ok ORDER BY at DESC LIMIT 1) AS error
+  FROM panel.bidder_runs WHERE shop=$1 AND at > now() - interval '7 days'"""
+
+
+async def health(d, shop: str) -> dict:
+    """23.12 (ТЗ, контроль): жив ли биддер — последний расчёт и запись, ошибки Avito, когда закончился обход выдачи."""
+    try:
+        h = dict(await d.fetchrow(HEALTH, shop) or {})
+        h["round_at"] = await d.fetchval("SELECT max(finished_at) FROM market.full_rounds WHERE finished_at > now() - interval '2 days'")
+        return h
+    except Exception:
+        log.exception("биддер %s: состояние не прочитано", shop)
+        return {}
 
 
 JOURNAL = """
@@ -1434,6 +1531,14 @@ def clean_config(raw: dict) -> dict:
             ("market_day_down", 0.01, 0.5, "Рынок: ниже рабочей ставки не больше", False, False),
             ("market_day_floor_rub", 0, 3, "Рынок: минимум суточного коридора, ₽", True, False),
             ("market_hold_minutes", 0, 1440, "Рынок: пауза, мин (0 — каждый полный обход)", True, False),
+            ("market_step_pct", 0.01, 0.3, "Рынок: шаг, доля ставки", False, False),          # 23.12, ТЗ стр. 9
+            ("market_pause_hours", 0, 24, "Рынок: пауза после смены, ч", False, False),
+            ("market_max_changes", 0, 48, "Рынок: смен за сутки, не больше (0 — без предела)", True, False),
+            ("market_confirm", 1, 10, "Рынок: обходов подряд для смены уровня спроса", True, False),
+            ("market_min_contacts7", 0, 100, "Рынок: поднимать от стольких контактов за 7 дней", True, False),
+            ("market_min_days7", 0, 7, "Рынок: … минимум в стольких днях", True, False),
+            ("market_budget_day", 100, 1_000_000, "Рынок: бюджет дня, ₽", True, True),            # Макс 23.12
+            ("market_budget_high", 100, 1_000_000, "Рынок: бюджет дня при высоком спросе, ₽", True, True),
             ("profit_per_sale", 0, 5000, "Желаемая прибыль с продажи", True, False),
             ("daily_budget", 100, 1_000_000, "Бюджет в день", True, True),
             ("min_bid", 1, 1000, "Ставка от", True, True),
@@ -1460,6 +1565,8 @@ def clean_config(raw: dict) -> dict:
             c[key] = _num(raw[key], lo, hi, name, integer, none)
             if key in ("market_step_rub", "market_day_floor_rub") and (isinstance(raw[key], bool) or float(raw[key]) != c[key]):
                 raise HTTPException(400, f"{name}: нужно целое число рублей")
+    if c.get("market_budget_day") and c.get("market_budget_high") and c["market_budget_high"] < c["market_budget_day"]:
+        raise HTTPException(400, "Бюджет при высоком спросе меньше бюджета обычного дня")
     if c.get("min_bid") and c.get("max_bid") and c["min_bid"] > c["max_bid"]:
         raise HTTPException(400, "«Ставка от» больше «Ставка до»")
     for key, name in (("up", "Поднимать"), ("down", "Снижать")):
@@ -1478,7 +1585,8 @@ def clean_config(raw: dict) -> dict:
             if a == b:
                 raise HTTPException(400, "Ночь: часы «с» и «до» совпадают")
             c["night"] = [a, b]
-    for key, name in (("pilot", "Тест"), ("push", "Поднимать в выдаче"), ("exclude", "Без галочки «Ведёт биддер»")):
+    for key, name in (("pilot", "Тест"), ("push", "Поднимать в выдаче"), ("exclude", "Без галочки «Ведёт биддер»"),
+                      ("market_only", "Пилот по ТЗ")):
         if key in raw:
             p = raw[key]
             if not isinstance(p, list) or len(p) > 200:

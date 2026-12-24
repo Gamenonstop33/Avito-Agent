@@ -396,3 +396,50 @@ a.tile-link { color: inherit; text-decoration: none; } a.tile-link:hover { borde
 .tbl tr.who-ours td { background: color-mix(in srgb, var(--good) 9%, transparent); }
 .seg.wrap { flex-wrap: wrap; }
 .serp-top td .badge { margin-left: 4px; }
+
+/* PlayStation (23.12): окна выдачи и закупки, места учётки */
+.ps-dlg { max-width: 680px; width: calc(100% - 32px); border: 1px solid var(--line); color: var(--text); background: var(--panel); }
+.ps-dlg::backdrop { background: rgba(0, 0, 0, .45); }
+.ps-dlg form.card { border: 0; padding: 0; margin: 0 0 10px; }
+.ps-text { margin: 10px 0; }
+.ps-text pre { white-space: pre-wrap; background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin: 0 0 6px; font: inherit; font-size: 13px; max-height: 260px; overflow: auto; }
+.ps-places { display: flex; flex-wrap: wrap; gap: 4px; }
+.ps-places .badge { margin-left: 0; }
+.ps-rep { width: 100%; }
+.ps-rep td { white-space: normal; }
+.ps-rep td.r { white-space: nowrap; width: 1%; }
+/* карточки (24.12) */
+.cards-warn { display: flex; gap: 12px; align-items: center; margin-bottom: 10px; border-color: var(--danger); color: var(--danger); }
+.cards-h { font-size: 15px; margin: 18px 0 8px; }
+.cards-inline { display: inline-flex; gap: 6px; align-items: center; }
+.cards-draft { margin-bottom: 12px; }
+.cards-photos { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.cards-photos figure { margin: 0; width: 220px; }
+.cards-photos img { width: 220px; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); display: block; }
+.cards-photos figcaption { font-size: 12px; margin-top: 4px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.cards-ph { width: 220px; aspect-ratio: 4 / 3; border-radius: 8px; border: 1px dashed var(--line); display: grid; place-items: center; font-size: 12px; color: var(--muted); padding: 8px; text-align: center; box-sizing: border-box; }
+.cards-ph.bad { color: var(--danger); }
+.cards-text { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; margin-bottom: 10px; }
+.cards-text label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+.cards-text textarea { font: inherit; font-size: 13px; }
+.card-desc { font-size: 13px; line-height: 1.45; border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; margin-top: 4px; max-height: 340px; overflow: auto; }
+.card-desc p { margin: 0 0 8px; }
+.cards-acts { align-items: center; margin: 0; }
+@media (max-width: 900px) { .cards-text { grid-template-columns: 1fr; } }
+/* боковая панель: группы Xbox и PS (24.12) */
+.nav-grp { display: flex; flex-direction: column; gap: 4px; }
+.nav-head { display: flex; align-items: center; gap: 12px; padding: 9px 10px; border: 0; background: none; border-radius: 8px; color: var(--text); font: inherit; font-weight: 700; cursor: pointer; text-align: left; width: 100%; }
+.nav-head:hover { background: var(--panel2); }
+.nav-head .chev { margin-left: auto; width: 16px; height: 16px; color: var(--muted); transition: transform .15s; }
+.nav-grp.open .nav-head .chev { transform: rotate(90deg); }
+.nav-items { display: flex; flex-direction: column; gap: 4px; padding-left: 10px; }
+.nav-grp:not(.open) .nav-items { display: none; }
+.nav-grp + .nav-grp { margin-top: 6px; }
+.mirror .nav-grp[data-grp="ps"] { display: none; }
+@media (max-width: 860px) {
+  .nav-grp, .nav-items { display: contents; }
+  .nav-grp:not(.open) .nav-items, .nav-grp.open .nav-head { display: none; }
+  .nav-head { flex: 1 1 0; min-width: 0; flex-direction: column; align-items: center; gap: 2px; font-size: 11px; font-weight: 600; padding: 6px 0; color: var(--accent-text); width: auto; }
+  .nav-head span { font-size: 10px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .nav-head .chev { display: none; }
+}

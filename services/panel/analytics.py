@@ -544,15 +544,19 @@ async def facts(d, a: date, b: date, shop: str | None, until: datetime | None = 
                              f"LEFT JOIN panel.personal_prices pp ON pp.months = s.months "
                              f"WHERE s.product = 'personal' AND day BETWEEN $1 AND $2 AND {sh} {cut} GROUP BY 1, 2",
                              a, b, shop, until)
-    term = _TERM.format(m="s.months")
-    full = await d.fetch(f"SELECT s.day, s.shop, coalesce(sum(coalesce(s.months, t.term) * pp.price / 2 / t.term), 0) "
-                         f"* {1 + PURCHASE_FEE} AS amt FROM panel.sales s CROSS JOIN LATERAL (SELECT {term} AS term) t "
-                         f"LEFT JOIN panel.purchase_prices pp ON pp.months = t.term "
-                         f"WHERE s.product = 'console' AND day BETWEEN $1 AND $2 AND {sh} {cut} GROUP BY 1, 2",
-                         a, b, shop, until)
+    sh_ = await shares(d, a, b)
+    from services.panel import psdb
+    if psdb.is_ps(d):   # PlayStation (psdb): закупка учётки — при первой продаже с неё
+        full = split(await d.fetch(psdb.FULL, a, b, until), sh_, shop)
+    else:
+        term = _TERM.format(m="s.months")
+        full = await d.fetch(f"SELECT s.day, s.shop, coalesce(sum(coalesce(s.months, t.term) * pp.price / 2 / t.term), 0) "
+                             f"* {1 + PURCHASE_FEE} AS amt FROM panel.sales s CROSS JOIN LATERAL (SELECT {term} AS term) t "
+                             f"LEFT JOIN panel.purchase_prices pp ON pp.months = t.term "
+                             f"WHERE s.product = 'console' AND day BETWEEN $1 AND $2 AND {sh} {cut} GROUP BY 1, 2",
+                             a, b, shop, until)
     if live is not None:
         traffic, spend = live_rows(a, spend, live)
-    sh_ = await shares(d, a, b)
     return {"sales": sales, "spend": spend, "own": split(own, sh_, shop), "traffic": traffic,
             "stock": split(stock, sh_, shop), "tax": tax, "acq": acq, "games": game, "personal": personal, "full": full}
 
@@ -662,7 +666,7 @@ def spend_tree(f: dict, terms: list) -> list[dict]:
         _node("avito", "Реклама на Avito", [_node(f"avito/{k}", KINDS.get(k, k), [
             _node(f"avito/{k}/{sh}", sh, amount=v) for (k2, sh), v in avito.items() if k2 == k])
             for k in sorted({k for k, _ in avito})]),
-        _node("stock", STOCK, [_node(f"stock/{t['months']}", f"учётки на {t['months']} мес — {round(t['n'])} шт"
+        _node("stock", STOCK, [_node(f"stock/{t['months']}", t.get("label") or f"учётки на {t['months']} мес — {round(t['n'])} шт"
                                      + (f", без цены {round(t['unpriced'])}" if t["unpriced"] else ""), amount=float(t["amt"]))
                                for t in terms]),
         _node("games", GAMES, [_node(f"games/{sh}", sh, amount=v) for (sh,), v in _group(f.get("games", []), "shop").items()]),
@@ -697,7 +701,10 @@ def with_prev(tree: list[dict], prev: list[dict]) -> list[dict]:
 
 
 async def stock_terms(d, a: date, b: date, f: dict, until: datetime | None = None) -> list:
-    """Закупка по срокам; при фильтре магазина — в той же доле, что закупка магазина в итогах (f)."""
+    """Закупка по срокам; при фильтре магазина — в той же доле, что закупка магазина в итогах (f). PS — по видам закупки."""
+    from services.panel import psdb
+    if psdb.is_ps(d):
+        return await psdb.stock_terms(d, a, b, f, until)
     rows = await d.fetch("SELECT months, count(*) AS n, count(*) FILTER (WHERE price IS NULL) AS unpriced, "
                          "coalesce(sum(price), 0) AS amt FROM panel.account_costs WHERE day BETWEEN $1 AND $2 "
                          "AND ($3::timestamptz IS NULL OR at < $3) GROUP BY 1 ORDER BY 1", a, b, until)
@@ -735,7 +742,9 @@ async def dash(start: str | None = None, end: str | None = None, shop: str = "",
                line: str = ""):   # line — в конце: mirror.py зовёт dash(a, b, shop, None, d) по порядку
     a, b = period(start, end)
     shop = shop if shop in {s[0] for s in SHOPS} else None
-    line = line if line in LINES else ""
+    from services.panel import psdb
+    plat = psdb.is_ps(d)                   # PlayStation: те же плитки на данных PS, игр у PS нет
+    line = line if line in LINES and not plat else ""
     games_only = line == "games"   # у игр нет объявлений, оплат по способу, сроков и долга — эти блоки не считаем
     span = (b - a).days + 1
     pa, pb = a - timedelta(days=span), a - timedelta(days=1)   # прошлый период той же длины — сразу перед выбранным
@@ -757,9 +766,10 @@ async def dash(start: str | None = None, end: str | None = None, shop: str = "",
     by_pay = [] if games_only else await d.fetch(
         f"SELECT pay, count(*) AS n, sum(revenue) AS revenue FROM panel.sales "
         f"WHERE day BETWEEN $1 AND $2 AND {sh} AND {NOT_OTHER} GROUP BY 1 ORDER BY 3 DESC NULLS LAST", a, b, shop)
+    term = psdb.TERM if plat else ("CASE product WHEN 'pc' THEN 'ПК' WHEN 'personal' THEN 'Личный' ELSE 'Консоль' END || ' · ' || "
+                                   "coalesce(months::text || ' мес', 'срок ?')")
     by_term = [] if games_only else await d.fetch(
-        f"SELECT CASE product WHEN 'pc' THEN 'ПК' WHEN 'personal' THEN 'Личный' ELSE 'Консоль' END || ' · ' || "
-        f"coalesce(months::text || ' мес', 'срок ?') AS label, count(*) AS n, sum(revenue) AS revenue FROM panel.sales "
+        f"SELECT {term} AS label, count(*) AS n, sum(revenue) AS revenue FROM panel.sales "
         f"WHERE day BETWEEN $1 AND $2 AND {sh} AND {NOT_OTHER} GROUP BY 1 ORDER BY 3 DESC NULLS LAST LIMIT 12", a, b, shop)
     tree = with_prev(spend_tree(f, await stock_terms(d, a, b, f)), spend_tree(prev, await stock_terms(d, pa, pb, prev, until)))
     months: dict[tuple, dict] = {}
@@ -782,16 +792,16 @@ async def dash(start: str | None = None, end: str | None = None, shop: str = "",
         x.update(await bids.bid_totals(d, s, e, shop, until=day[0], live=day[1]))
     return {
         "start": a.isoformat(), "end": b.isoformat(), "prev_start": pa.isoformat(), "prev_end": pb.isoformat(),
-        "unit": unit, "shops": [s[0] for s in SHOPS], "today": today, "line": line, "lines": LINES,
-        "split": None if line else {k: {"now": split_now[k], "prev": split_prev[k]} for k in LINES},
+        "unit": unit, "shops": [s[0] for s in SHOPS], "today": today, "line": line, "lines": {} if plat else LINES,
+        "split": None if line or plat else {k: {"now": split_now[k], "prev": split_prev[k]} for k in LINES},
         "totals": t, "prev": tp, "series": series(f, a, b, unit),
         "top_ads": {} if games_only else await bids.top_ads(d, a, b, pa, pb, shop, until, plive),
         "by_pay": [dict(r) for r in by_pay], "by_term": [dict(r) for r in by_term],
         "top_items": [] if games_only else await top_items(d, a, b, pa, pb, shop, until=until, live=plive),
         "spend_tree": tree,
-        "debt": None if games_only else await replacements.debt_now(d),
-        "debt_period": None if games_only else await debt.for_period(d, a, b),
-        "debt_prev": None if games_only else await debt.for_period(d, pa, pb),
+        "debt": None if games_only else await (psdb.debt_now(d) if plat else replacements.debt_now(d)),
+        "debt_period": None if games_only else await (psdb.debt_period if plat else debt.for_period)(d, a, b),
+        "debt_prev": None if games_only else await (psdb.debt_period if plat else debt.for_period)(d, pa, pb),
         "months": [{"month": k[0].isoformat(), "shop": k[1], **v,
                     "profit": v["revenue"] - v["avito"] - v["stock"] - v["tax"] - v["acq"] - v["own"] - v["games"]
                     - v["personal"]}
@@ -825,8 +835,17 @@ async def expenses(start: str | None = None, end: str | None = None, u=Depends(u
     game = await d.fetch(f"SELECT day, shop, count(*) AS n, sum(amount) AS amount, sum(cost) AS cost, "
                          f"count(*) FILTER (WHERE status = 'draft') AS draft FROM ({_games}) g "
                          f"WHERE day BETWEEN $1 AND $2 GROUP BY 1, 2 ORDER BY 1 DESC, 2", a, b)
+    from services.panel import psdb
+    ps_ = None
+    if psdb.is_ps(d):   # PlayStation: закупка — по видам (учётка, PS Plus, EA Play…), прайс — поставщика в USDT
+        from services.panel import ps as pps
+        from shared import ps as sps
+        stock = await psdb.stock_months(d, a, b)
+        w = await pps.wallet_now(d)
+        ps_ = {"supplier": await pps.setting(d, "supplier", sps.DEFAULT_SUPPLIER),
+               "wallet": {"usdt": w.usdt, "rate": w.rate, "rub": sps.money(w.rub)}}
     return {"rows": [dict(r) for r in rows], "avito": [dict(r) | {"kind": KINDS.get(r["kind"], r["kind"])} for r in avito],
-            "stock": [dict(r) for r in stock], "prices": [dict(r) for r in prices],
+            "ps": ps_, "stock": [dict(r) for r in stock], "prices": [dict(r) for r in prices],
             "personal_prices": [dict(r) for r in personal], "games": [dict(r) for r in game],
             "categories": CATEGORIES, "income": list(INCOME), "shops": [s[0] for s in SHOPS]}
 
@@ -854,6 +873,9 @@ async def set_personal_prices(body: Prices, u=Depends(user), d=Depends(db)):
 
 
 async def save_prices(d, table: str, body: Prices) -> dict:
+    from services.panel import psdb
+    if psdb.is_ps(d):   # прайс учёток Xbox из раздела PS не правим — у PS свой прайс поставщика
+        raise HTTPException(409, "У PlayStation свой прайс поставщика — в «Расходах» PS")
     seen = set()
     for x in body.items:
         if not 1 <= x.months <= 36 or x.months in seen or not 0 <= x.price < 1_000_000:

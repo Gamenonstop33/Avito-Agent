@@ -12,8 +12,19 @@ const HINTS = [
   "Какой срок покупают чаще всего и какой приносит больше денег?",
   "Сколько клиентов купили повторно за год?",
 ];
+// PlayStation (24.12): тот же аналитик на данных PS; биддера у PS нет, разговор — свой
+const PS_HINTS = [
+  "Выручка и прибыль PS по месяцам",
+  "Сколько продали PS Plus по тарифам и консолям?",
+  "Во что обошлась закупка PS за месяц?",
+  "Сколько стоила одна продажа PS на Avito?",
+  "Сравни GameNonStop и PREMIUM по PS за декабрь",
+];
 
 function aiView() {
+  const key = PLAT ? `panel-chat-${PLAT}` : "panel-chat";
+  try { CHAT.msgs = JSON.parse(sessionStorage.getItem(key) || "[]"); } catch { CHAT.msgs = []; }
+  const hints = PLAT === "ps" ? PS_HINTS : HINTS;
   const page = h("div", { class: "page wide ai-page" });
   const log = h("div", { class: "chat" });
   const input = h("textarea", { rows: 2, placeholder: "Спросите про выручку, расходы, объявления, клиентов…",
@@ -26,11 +37,11 @@ function aiView() {
       h("section", { class: "card chat-card" }, log, h("div", { class: "ask" }, input, h("div", { class: "ask-btns" }, btn, clear))),
       h("section", { class: "card" }, h("h3", {}, "Сводки за день"), sums)));
 
-  function keep() { try { sessionStorage.setItem("panel-chat", JSON.stringify(CHAT.msgs.slice(-20))); } catch {} }
+  function keep() { try { sessionStorage.setItem(key, JSON.stringify(CHAT.msgs.slice(-20))); } catch {} }
   function draw() {
     if (!CHAT.msgs.length) {
       log.replaceChildren(h("div", { class: "hints" }, h("div", { class: "muted small" }, "Например:"),
-        HINTS.map((q) => h("button", { class: "chip", onclick: () => { input.value = q; send(); } }, q))));
+        hints.map((q) => h("button", { class: "chip", onclick: () => { input.value = q; send(); } }, q))));
       return;
     }
     log.replaceChildren(...CHAT.msgs.map(bubble));

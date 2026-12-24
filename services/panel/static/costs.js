@@ -17,6 +17,11 @@ function costsView() {
     const [a, b] = rangeDates(COSTS.range);
     let d;
     try { d = await api(`/api/expenses?start=${a}&end=${b}`); } catch (e) { body.replaceChildren(h("div", { class: "empty" }, e.message)); return; }
+    if (d.ps) {   // PlayStation: те же блоки; игр и личных у PS нет, прайс — поставщика в USDT, ниже кошелёк USDT
+      body.replaceChildren(h("div", { class: "grid2" }, h("div", { class: "stack" }, stockTable(d), expenseForm(d, load), ownList(d, load)),
+        h("div", { class: "stack" }, avitoTable(d), psSupplierEditor(d.ps.supplier, load))), psWallet({ wallet: d.ps.wallet }, load));
+      return;
+    }
     body.replaceChildren(h("div", { class: "grid2" }, h("div", { class: "stack" }, stockTable(d), gamesTable(d), expenseForm(d, load), ownList(d, load)),
       h("div", { class: "stack" }, avitoTable(d), priceEditor(d, load), priceEditor(d, load, PERSONAL_PRICES))));
   }
@@ -26,7 +31,9 @@ function costsView() {
 
 function expenseForm(d, reload) {
   const err = h("div", { class: "err", hidden: true });
-  const f = h("form", { class: "card", autocomplete: "off" }, h("h3", {}, "Внести расход"), h("div", { class: "card-hint" }, "только то, что кабинет не считает сам: авитологи, подарочные игры, сервисы, зарплата и т.п. Рекламу Avito, закупку учёток, игр и личных, налог 6% и эквайринг 0,7% вносить не нужно"),
+  const f = h("form", { class: "card", autocomplete: "off" }, h("h3", {}, "Внести расход"), h("div", { class: "card-hint" }, d.ps
+    ? "только то, что кабинет не считает сам: авитологи, сервисы, зарплата и т.п. Рекламу Avito, закупку PS (вносится в «Учётках»), налог 6% и эквайринг 0,7% вносить не нужно"
+    : "только то, что кабинет не считает сам: авитологи, подарочные игры, сервисы, зарплата и т.п. Рекламу Avito, закупку учёток, игр и личных, налог 6% и эквайринг 0,7% вносить не нужно"),
     h("div", { class: "form-row" },
       h("label", {}, "Дата", h("input", { type: "date", name: "day", required: true, value: iso(mskToday()) })),
       h("label", {}, "Сумма, ₽", h("input", { type: "number", name: "amount", min: "1", step: "0.01", required: true, inputmode: "decimal" })),
@@ -90,13 +97,16 @@ function stockTable(d) {
   const sum = (list, k) => list.reduce((a, r) => a + +r[k], 0);
   const rows = Object.keys(byMonth).sort().reverse().map((m) => ({ label: bucketLabel(m, "month", true), ord: m,
     n: sum(byMonth[m], "n"), amount: sum(byMonth[m], "amount"), unpriced: sum(byMonth[m], "unpriced"),
-    children: byMonth[m].map((r) => ({ label: `на ${r.months} мес`, ord: r.months, n: r.n, amount: +r.amount, unpriced: r.unpriced })) }));
+    children: byMonth[m].map((r) => ({ label: r.label || `на ${r.months} мес`, ord: r.months ?? r.label, n: r.n, amount: +r.amount, unpriced: r.unpriced })) }));
   const total = { label: "Всего", n: sum(d.stock, "n"), amount: sum(d.stock, "amount"), unpriced: sum(d.stock, "unpriced") };
-  return card(`Закупка учёток: ${rub(total.amount)} за ${num(total.n)} шт`, h("div", { class: "card-hint" }, "считается сама: каждая учётка из таблицы — в день активации по закупочной цене своего срока плюс 1,5% комиссии за конвертацию в USDT. Нажмите месяц ▸ — разбивка по срокам"), rows.length ? treeTable({ id: "costs-stock", rows,
-    columns: [{ label: "Месяц ▸ срок учётки" }, { label: "Учёток", cell: (n) => num(n.n), val: (n) => +n.n }, { label: "Сумма", cell: (n) => rub(n.amount), cls: "r b", val: (n) => n.amount },
-      { label: "Без цены", cell: (n) => n.unpriced ? `${n.unpriced} шт.` : "", cls: "r muted", val: (n) => +n.unpriced || 0 }], total })
-    : h("div", { class: "empty" }, "За период учёток не активировали."),
-    h("div", { class: "muted small" }, "«Без цены» — такого срока нет в закупочном прайсе ниже, добавьте строку."));
+  const ps = !!d.ps;
+  return card(`Закупка ${ps ? "PS" : "учёток"}: ${rub(total.amount)} за ${num(total.n)} шт`, h("div", { class: "card-hint" }, ps
+    ? "считается сама: каждая закупка из «Учёток» (учётка, PS Plus, EA Play, повышение тарифа) — в день оплаты, рубли по курсу кошелька USDT; затраты замен — в день замены. Нажмите месяц ▸ — по видам"
+    : "считается сама: каждая учётка из таблицы — в день активации по закупочной цене своего срока плюс 1,5% комиссии за конвертацию в USDT. Нажмите месяц ▸ — разбивка по срокам"), rows.length ? treeTable({ id: "costs-stock", rows,
+    columns: [{ label: ps ? "Месяц ▸ что купили" : "Месяц ▸ срок учётки" }, { label: ps ? "Закупок" : "Учёток", cell: (n) => num(n.n), val: (n) => +n.n }, { label: "Сумма", cell: (n) => rub(n.amount), cls: "r b", val: (n) => n.amount },
+      ...(ps ? [] : [{ label: "Без цены", cell: (n) => n.unpriced ? `${n.unpriced} шт.` : "", cls: "r muted", val: (n) => +n.unpriced || 0 }])], total })
+    : h("div", { class: "empty" }, ps ? "За период закупок PS не было." : "За период учёток не активировали."),
+    ps ? "" : h("div", { class: "muted small" }, "«Без цены» — такого срока нет в закупочном прайсе ниже, добавьте строку."));
 }
 
 // игры (06.12): по утреннему списку в VK — бот находит в переписке, владелец проверяет

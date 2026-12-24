@@ -312,7 +312,9 @@ def compact(res: dict, limit: int = 60) -> str:
 
 
 async def ask(d, llm: LLM, history: list[dict], today: date) -> dict:
-    msgs = [{"role": "system", "content": SYSTEM + f"\nСегодня {today:%d.%m.%Y} ({today.isoformat()})."}] + history
+    from services.panel import psdb
+    system = psdb.ai_system() if psdb.is_ps(d) else SYSTEM   # PlayStation: те же виды над данными PS (схема ai_ps)
+    msgs = [{"role": "system", "content": system + f"\nСегодня {today:%d.%m.%Y} ({today.isoformat()})."}] + history
     steps, last, draft = [], None, None
     for _ in range(STEPS):
         try:

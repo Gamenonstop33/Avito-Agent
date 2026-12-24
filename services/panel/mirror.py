@@ -38,7 +38,7 @@ router = APIRouter(prefix="/api")
 EVERY = 15 * 60
 STATIC = Path(__file__).parent / "static"
 HOST = "storage.yandexcloud.net"
-FILES = ("app.css", "mirror.js", "charts.js", "dash.js", "accounts.js", "ads.js", "costs.js", "replacements.js", "serp.js", "ai.js", "app.js")
+FILES = ("app.css", "mirror.js", "charts.js", "dash.js", "accounts.js", "ads.js", "costs.js", "replacements.js", "serp.js", "ai.js", "ps.js", "cards.js", "app.js")
 CSP = ("default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; "
        "form-action 'none'")
 

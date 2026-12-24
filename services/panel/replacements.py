@@ -22,6 +22,9 @@ async def debt_now(d) -> dict:
 
 @router.get("")
 async def listing(u=Depends(user), d=Depends(db)):
+    from services.panel import psdb
+    if psdb.is_ps(d):   # PlayStation: места, где подписки учётки не хватает до срока клиента
+        return await psdb.replacements(d)
     rows = await debt.places(d, SHOP_GW)
     show = [r for r in rows if r["state"] in ("overdue", "week", "month", "later")]
     show.sort(key=lambda r: (["overdue", "week", "month", "later"].index(r["state"]), r["aend"], r["id"], r["n"]))
@@ -39,6 +42,9 @@ class Give(BaseModel):
 
 @router.post("")
 async def give(body: Give, u=Depends(user), d=Depends(db)):
+    from services.panel import psdb
+    if psdb.is_ps(d):
+        return await give_ps(body, u, d)
     chat = (replace.CHAT.search(body.chat or "") or [None])[0]
     if body.chat and not chat:
         raise HTTPException(400, "в ссылке нет чата Avito (u2i-… или u2u-…)")
@@ -57,3 +63,18 @@ async def give(body: Give, u=Depends(user), d=Depends(db)):
     if err:
         raise HTTPException(409, err)
     return {"ok": True, "lines": lines}
+
+
+async def give_ps(body: Give, u, d) -> dict:
+    """Замена PS: место клиента освобождается, кабинет подбирает другую учётку с подпиской на его срок (ps.replace_place),
+    данные уходят в чат клиента, если чат заказа известен; иначе — тексты для копирования."""
+    from services.panel import ps
+    oid = await d.fetchval("SELECT order_id FROM ps.issues WHERE account_id=$1 AND n=$2 AND ended_at IS NULL",
+                           body.account_id, body.slot)
+    if not oid:
+        raise HTTPException(404, "На этом месте уже никого нет — обновите страницу")
+    res = await ps.replace_place(oid, ps.IssueIn(send=True), u, d.raw)
+    p = res["place"]
+    head = (f"Учётка №{p['account_id']}, место {p['n']}, до {p['until']:%d.%m.%Y}. " +
+            ("Данные отправлены клиенту в чат." if res["sent"] else "Чата заказа нет — отправьте клиенту сами:"))
+    return {"ok": True, "lines": [head] + ([] if res["sent"] else res["texts"])}

@@ -16,14 +16,15 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from services.mailin.main import DOMAIN, SCHEMA as MAIL_SCHEMA
-from services.panel import accounts, ads, ai, analytics, auth, bidder, bids, market, market_rounds, mirror, replacements
+from services.panel import accounts, ads, ai, analytics, auth, bidder, bids, cards, market, market_rounds, mirror, ps, psdb, replacements
 from services.panel.deps import any_user, db, user
 from shared.db import connect
 
 STATIC = Path(__file__).parent / "static"
 # прочитано ли письмо — только для кабинета (mailin эту колонку не трогает)
 SCHEMA = (auth.SCHEMA + MAIL_SCHEMA + "ALTER TABLE mail.inbox ADD COLUMN IF NOT EXISTS seen_at timestamptz;\n"
-          + analytics.SCHEMA + bids.SCHEMA + bidder.SCHEMA + ai.SCHEMA + market.SCHEMA)
+          + analytics.SCHEMA + bids.SCHEMA + bidder.SCHEMA + ai.SCHEMA + market.SCHEMA + ps.SCHEMA + cards.SCHEMA
+          + psdb.SCHEMA + psdb.AI_SCHEMA)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 throttle = auth.Throttle()
 
@@ -46,6 +47,8 @@ async def lifespan(app: FastAPI):
     tasks.append(asyncio.create_task(mirror.mirror_loop(app.state.db)))
     # выдача Avito со своего парсера на VPS (08.12): снимков нет 45 мин — админам (market.py)
     tasks.append(asyncio.create_task(market.stale_loop(app.state.db)))
+    # вкладка «Карточки» (24.12): тексты и фото новых объявлений, выкладка фида, ставки новых (cards.py)
+    tasks += [asyncio.create_task(cards.gen_loop(app.state.db)), asyncio.create_task(cards.work_loop(app.state.db))]
     yield
     for t in tasks:
         t.cancel()
@@ -170,8 +173,10 @@ app.include_router(analytics.router)
 app.include_router(ads.router)
 app.include_router(ai.router)
 app.include_router(bidder.router)
+app.include_router(cards.router)
 app.include_router(market.router)
 app.include_router(mirror.router)
+app.include_router(ps.router)
 app.include_router(replacements.router)
 
 

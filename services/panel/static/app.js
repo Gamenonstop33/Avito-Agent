@@ -14,7 +14,12 @@ function h(tag, attrs, ...kids) {
   return el;
 }
 
+// раздел PlayStation (24.12): те же экраны, что у Xbox; запросы с ?plat=ps — кабинет отвечает данными PS (psdb.py)
+let PLAT = "";
+const navHref = (v) => (PLAT ? `#/${PLAT}/` : "#/") + v;
+
 async function api(path, opts = {}) {
+  if (PLAT && path.startsWith("/api/") && !path.startsWith("/api/ps")) path += (path.includes("?") ? "&" : "?") + "plat=" + PLAT;
   if (window.MIRROR) return window.MIRROR(path, opts);      // копия в бакете, только просмотр (mirror.js)
   const r = await fetch(path, {
     method: opts.method || "GET", credentials: "same-origin",
@@ -102,14 +107,53 @@ async function start() {
 }
 
 // ---------- разделы ----------
-const VIEWS = { dash: dashView, ads: adsView, serp: serpView, accounts: accountsView, mail: mailView, costs: costsView, ai: aiView, repl: replView };
+// 24.12 (Леонид): две раскрывающиеся группы, Xbox и PS. У PS те же экраны на данных PS («плитки на даше, как все выглядит,
+// тоже самое»), свои — только учётки (склад, заказы и выдача) и выдача Avito; почты у PS нет
+const VIEWS = { dash: dashView, ads: adsView, serp: serpView, accounts: accountsView, mail: mailView, costs: costsView, ai: aiView, repl: replView, ps: psView, cards: cardsView };
+const PS_VIEWS = { dash: dashView, ads: adsView, serp: psSerpView, accounts: psView, ai: aiView, repl: replView, cards: cardsView, costs: costsView };
+const NAV_KEY = "panel-nav";
+(function buildNav() {
+  const xbox = $('.nav-grp[data-grp="xbox"] .nav-items'), ps = $('.nav-grp[data-grp="ps"] .nav-items');
+  ps.replaceChildren(...[...xbox.querySelectorAll("a")].filter((a) => PS_VIEWS[a.dataset.view]).map((a) => {
+    const b = a.cloneNode(true);
+    b.href = `#/ps/${a.dataset.view}`; b.dataset.view = `ps/${a.dataset.view}`;
+    return b;
+  }));
+  let open = {};
+  try { open = JSON.parse(localStorage.getItem(NAV_KEY) || "{}"); } catch {}
+  document.querySelectorAll(".nav-grp").forEach((g) => {
+    g.classList.toggle("open", open[g.dataset.grp] ?? g.dataset.grp === "xbox");
+    g.querySelector(".nav-head").onclick = () => {
+      if (matchMedia("(max-width: 860px)").matches) location.hash = g.dataset.grp === "ps" ? "#/ps/dash" : "#/dash";
+      else navOpen(g.dataset.grp, !g.classList.contains("open"));
+    };
+  });
+})();
+function navOpen(grp, on = true) {
+  const mobile = matchMedia("(max-width: 860px)").matches;      // на телефоне — одна группа, вторая кнопкой-переключателем
+  const state = {};
+  document.querySelectorAll(".nav-grp").forEach((g) => {
+    const want = g.dataset.grp === grp ? on : mobile ? false : g.classList.contains("open");
+    g.classList.toggle("open", want); state[g.dataset.grp] = want;
+  });
+  try { localStorage.setItem(NAV_KEY, JSON.stringify(state)); } catch {}
+}
 function route() {
   if (!ME) return;
   const [, view = "dash", ...rest] = location.hash.split("/");
   const v = VIEWS[view] && !(window.MIRROR && !["dash", "ads"].includes(view)) ? view : "dash";
-  document.querySelectorAll(".side a").forEach((a) => a.classList.toggle("on", a.dataset.view === v));
+  const key = v === "ps" ? `ps/${PS_VIEWS[rest[0]] ? rest[0] : "dash"}` : v;
+  PLAT = v === "ps" ? "ps" : "";
+  document.querySelectorAll(".side a").forEach((a) => a.classList.toggle("on", a.dataset.view === key));
+  const grp = $(`.nav-grp[data-grp="${v === "ps" ? "ps" : "xbox"}"]`);
+  if (grp && (!grp.classList.contains("open") || matchMedia("(max-width: 860px)").matches)) navOpen(grp.dataset.grp);
   const main = $("#view");
-  if (main.dataset.view !== v || v !== "mail") { main.replaceChildren(VIEWS[v](rest)); main.dataset.view = v; }
+  if (main.dataset.view !== key || v !== "mail") {
+    const page = v === "ps" ? PS_VIEWS[key.slice(3)]() : VIEWS[v](rest);
+    const title = PLAT && page.querySelector(".page-head h1");
+    if (title) title.textContent = `PlayStation · ${title.textContent}`;
+    main.replaceChildren(page); main.dataset.view = key;
+  }
   if (v === "mail") mailRoute(rest);
 }
 addEventListener("hashchange", route);

@@ -5,6 +5,10 @@ from services.panel import auth
 
 
 def db(request: Request):
+    """База запроса. ?plat=ps — разделы Xbox на данных PlayStation (psdb: те же экраны, таблицы подменяются видами PS)."""
+    if request.query_params.get("plat") == "ps":
+        from services.panel import psdb   # psdb → ps → deps: импорт здесь, а не наверху
+        return psdb.PsDB(request.app.state.db)
     return request.app.state.db
 
 
