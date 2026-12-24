@@ -94,9 +94,9 @@ function dailyCatalog(d) {
       + (x.coverage.closed_items > 0 ? `; закрыто ${num(x.coverage.closed_items)}` : "");
   const flag = (v) => v === true ? "да" : v === false ? "нет" : "неизвестно";
   const table = rows.length ? flatTable({ id: "serp-catalog", cls: "serp-catalog", items: rows,
-    columns: [["Продавец", (x) => d.rivals[x.seller_url] || x.name], ["Сбор", (x) => x.status],
+    columns: [["Продавец", (x) => d.rivals[x.seller_url] || x.name], ["Последний обход", (x) => x.status],
       ["Карточек Xbox/PlayStation", count], ["Сегодня (Avito)", (x) => x.today_current ? counter(x, "sum_today", "today_current_known") : null],
-      ["Всего просмотров", (x) => counter(x, "sum_total", "total_known")], ["Проверено карточек", (x) => value(x, "views_succeeded")],
+      ["Всего просмотров", (x) => counter(x, "sum_total", "total_known")], ["Проверено за обход", (x) => value(x, "views_succeeded")],
       ["Последний сбор, МСК", (x) => x.finished_at || x.started_at]].map(([label, val], i) => ({ label, val, cls: [2, 3, 4, 5].includes(i) ? "r" : "" })),
     row: (x) => h("tr", {},
       h("td", {}, h("a", { href: "https://www.avito.ru" + x.seller_url, target: "_blank", rel: "noopener noreferrer" }, d.rivals[x.seller_url] || x.name)),
@@ -111,8 +111,8 @@ function dailyCatalog(d) {
       h("td", { class: "r" }, x.status === "missing" || x.views_succeeded == null || x.views_attempted == null ? "—" : `${num(x.views_succeeded)}/${num(x.views_attempted)}`),
       h("td", { class: "muted small" }, x.finished_at || x.started_at ? full(x.finished_at || x.started_at) : "—")) })
     : h("div", { class: "empty" }, "Данные ежедневного каталога ещё не поступили");
-  return card("Каталог Xbox + PlayStation — ежедневно",
-    h("div", { class: "muted small" }, "Отдельный сбор каталогов семи конкурентов, независимо от попадания в топ-30. Суммы — по уникальным включённым карточкам; покрытие замерами указано под счётчиками. Неполный сбор не означает полный итог магазина."), table);
+  return card("Каталог Xbox + PlayStation",
+    h("div", { class: "muted small" }, "Обходы в 12:00, 18:00 и 23:00 МСК. Каждое объявление учитываем один раз по последнему доступному счётчику за день, даже если позже его сняли. Просмотры из топ-30 отдельно не прибавляем."), table);
 }
 
 function collectionStatus(d) {

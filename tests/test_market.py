@@ -394,6 +394,38 @@ def test_catalog_rejects_misleading_coverage(monkeypatch, change):
     assert not panel.app.state.db.calls
 
 
+def test_catalog_latest_keeps_earlier_values_when_last_scan_is_empty():
+    now = datetime(2026, 12, 24, 20, 10, tzinfo=timezone.utc)
+    day = now.astimezone(market.MSK).date()
+    shop, other = list(market.RIVALS)[:2]
+    snapshot = dict(id=9, seller_url=shop, day_msk=day, finished_at=now,
+                    status="complete", catalog_complete=True, classification_complete=True,
+                    views_succeeded=0, views_attempted=0, included_unique=0)
+    earlier = dict(seller_url=shop, item_id=1, classification="included", day_msk=day,
+                   today=12, total=545, observed_at=now - timedelta(hours=5),
+                   counter_status="ok", closed=True)
+
+    class DailyDB:
+        async def fetch(self, sql, *args):
+            if "FROM market.catalog_runs" in sql:
+                return [snapshot]
+            assert "FROM market.catalog_daily_items" in sql
+            assert args == ([day],)
+            return [earlier, dict(earlier, item_id=2, today=0, total=91, closed=False),
+                    dict(earlier, item_id=3, classification="excluded", today=None, total=None),
+                    dict(earlier, item_id=4, day_msk=day - timedelta(days=1)),
+                    dict(earlier, item_id=5, seller_url=other)]
+
+    result = asyncio.run(market.catalog_latest(DailyDB(), now))
+    assert result[0]["sum_today"] == 12 and result[0]["sum_total"] == 636
+    assert result[0]["included_unique"] == 2 and result[0]["excluded_unique"] == 1
+    assert result[0]["coverage"]["today_current_known"] == 2
+    assert result[0]["coverage"]["closed_items"] == 1
+    assert result[0]["views_attempted"] == 0 and result[1]["status"] == "missing"
+    tomorrow = asyncio.run(market.catalog_latest(DailyDB(), now + timedelta(hours=1)))
+    assert tomorrow[0]["sum_today"] is None and tomorrow[0]["sum_today_observed"] == 12
+
+
 def test_catalog_summary_current_day_coverage_and_no_platform_double_count():
     now = datetime(2026, 12, 9, 21, 10, tzinfo=timezone.utc)
     snapshot = market.Catalog.model_validate(catalog_payload()).model_dump()

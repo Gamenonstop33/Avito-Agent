@@ -12,10 +12,11 @@
  - views: публичные счётчики карточки «всего» и «сегодня», время ответа, значки, закрытие.
    day в API — прямой today Avito с датой замера по Москве, не разность за 24 часа.
  - sellers / reviews: профили и отзывы; имена покупателей и тексты отзывов не сохраняются.
- - catalog_runs / catalog_items: отдельный ежедневный обход полного каталога семи
+ - catalog_runs / catalog_items: три обхода в день по полным каталогам семи
    конкурентов с классификацией Xbox/PlayStation, уникальными ID, полнотой обхода и
    покрытия счётчиков. Эти суммы не смешиваются с топ-30. Partial можно продолжить;
-   complete неизменяем, повтор идентичного снимка идемпотентен.
+   complete неизменяем, повтор идентичного снимка идемпотентен. catalog_daily_items
+   даёт последнее доступное значение каждого объявления за московскую дату.
 
 Статусы HTTP-сборщика и отсутствие новых целевых снимков используются для уведомлений.
 """
@@ -88,6 +89,30 @@ CREATE TABLE IF NOT EXISTS market.catalog_items (
     observed_at timestamptz, total int, today int, closed boolean NOT NULL DEFAULT false,
     PRIMARY KEY (catalog_id, item_id));
 """
+# The original observations stay in catalog_items. Select by observation time
+# even when the panel receives a delayed noon snapshot after the evening run.
+CATALOG_DAILY_SQL = """
+WITH observations AS (
+    SELECT (coalesce(i.observed_at, r.finished_at) AT TIME ZONE 'Europe/Moscow')::date AS day_msk,
+           i.item_id, r.seller_url, i.catalog_id, i.classification, i.counter_status,
+           i.observed_at, i.today, i.total, i.closed,
+           coalesce(i.observed_at, r.finished_at) AS sample_time,
+           (i.classification = 'included' AND i.counter_status = 'ok'
+            AND NOT i.closed AND i.today IS NOT NULL AND i.observed_at IS NOT NULL) AS measured
+    FROM market.catalog_items i JOIN market.catalog_runs r ON r.id = i.catalog_id
+)
+SELECT DISTINCT ON (day_msk, item_id)
+       day_msk, item_id, seller_url, catalog_id, classification, counter_status, observed_at,
+       CASE WHEN measured THEN today END AS today,
+       CASE WHEN measured THEN total END AS total,
+       first_value(closed) OVER (
+           PARTITION BY day_msk, item_id ORDER BY sample_time DESC, catalog_id DESC
+       ) AS closed
+FROM observations
+ORDER BY day_msk, item_id, measured DESC, (classification = 'included') DESC,
+         sample_time DESC, catalog_id DESC
+"""
+SCHEMA += "CREATE OR REPLACE VIEW market.catalog_daily_items AS " + CATALOG_DAILY_SQL + ";\n"
 SCHEMA += market_rounds.SCHEMA
 
 
@@ -474,23 +499,37 @@ def _catalog_summary(snapshot, rows, now: datetime) -> dict:
     return result
 
 
+def _catalog_day(snapshot, items, now):
+    """Keep the last scan's status and show unique listings for its Moscow date."""
+    snapshot = dict(snapshot)
+    included = [i for i in items if i["classification"] == "included"]
+    snapshot.update(discovered_unique=len(items), included_unique=len(included),
+                    excluded_unique=sum(i["classification"] == "excluded" for i in items),
+                    ambiguous_unique=sum(i["classification"] == "ambiguous" for i in items))
+    return _catalog_summary(snapshot, included, now)
+
+
 async def catalog_latest(d, now: datetime | None = None) -> list[dict]:
-    """The latest full-profile attempt for each rival, independent of SERP selection."""
+    """Daily totals are independent of top-30. Attempt metadata describes the latest scan."""
     now = now or datetime.now(timezone.utc)
     snapshots = await d.fetch("""
-        SELECT DISTINCT ON (seller_url) * FROM market.catalog_runs
+        SELECT DISTINCT ON (seller_url) *, (finished_at AT TIME ZONE 'Europe/Moscow')::date AS day_msk
+        FROM market.catalog_runs
         WHERE seller_url = ANY($1::text[])
         ORDER BY seller_url, finished_at DESC, id DESC""", list(RIVALS))
     rows = await d.fetch("""
-        SELECT catalog_id, item_id, observed_at, total, today, counter_status, closed
-        FROM market.catalog_items WHERE catalog_id = ANY($1::bigint[]) AND classification = 'included'
-        ORDER BY catalog_id, item_id""", [s["id"] for s in snapshots]) if snapshots else []
+        SELECT day_msk, seller_url, item_id, classification, observed_at, total, today, counter_status, closed
+        FROM market.catalog_daily_items WHERE day_msk = ANY($1::date[])
+        """, sorted({s["day_msk"] for s in snapshots})) if snapshots else []
+    daily = {}
+    for row in rows:
+        daily.setdefault((row["seller_url"], row["day_msk"]), []).append(row)
     by_seller = {s["seller_url"]: s for s in snapshots}
     result = []
     for seller_url, name in RIVALS.items():
         if seller_url in by_seller:
             snapshot = by_seller[seller_url]
-            result.append(_catalog_summary(snapshot, [r for r in rows if r["catalog_id"] == snapshot["id"]], now))
+            result.append(_catalog_day(snapshot, daily.get((seller_url, snapshot["day_msk"]), []), now))
         else:
             result.append({"seller_url": seller_url, "name": name, "status": "missing", "run_id": None,
                 "started_at": None, "finished_at": None, "discovered_unique": None, "included_unique": None,
