@@ -287,3 +287,106 @@ def test_panel_flow_real_db(monkeypatch):
         ok(c.post("/api/ps/accounts", json={"login": "a2@ps.test", "tariff": "extra", "plus": {"rub": 4541.32},
                                             "places": [{"console": "ps5", "kind": "primary"}]}))
         assert [p["console"] for p in c.get("/api/ps").json()["accounts"][0]["places"]] == ["ps4", "ps4", "ps5", "ps5"]
+
+
+@pytest.mark.skipif(not DB_URL, reason="нужна тестовая база: PS_TEST_DATABASE_URL")
+def test_sheet_real_db():
+    """«Учётки» PS — таблица, как у Xbox (24.12): закупка новой учётки по прайсу, ручная выдача и правка мест в ячейках,
+    срок, тариф и EA с пересчётом закупки, место оплаченному заказу бота по чату, списание."""
+    import asyncpg
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from services.panel import deps, ps as panel_ps
+
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.db = await asyncpg.create_pool(DB_URL, min_size=1, max_size=3)
+        async with app.state.db.acquire() as con:
+            await con.execute(STUBS)
+            await con.execute(panel_ps.SCHEMA)
+            await con.execute(panel_ps.SCHEMA)
+        yield
+        await app.state.db.close()
+
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(panel_ps.router)
+    app.dependency_overrides[deps.user] = lambda: {"login": "test", "must_change": False}
+    t = panel_ps.today()
+    with TestClient(app) as c:
+        ok = lambda r: (r.status_code == 200) or pytest.fail(f"{r.status_code} {r.text}")
+        cell = lambda aid, field, value: c.patch(f"/api/ps/sheet/{aid}", json={"field": field, "value": value})
+        sql = lambda q, *a: c.portal.call(app.state.db.fetch, q, *a)
+        aid = c.post("/api/ps/accounts", json={"login": "s1@ps.test", "password": "pw", "tariff": "deluxe", "months": 12,
+                                               "codes": ["aaa111 bbb222 ccc333"]}).json()["id"]
+        # закупка — сама по прайсу поставщика × курс (как прайс закупки у Xbox)
+        buy = {r["kind"]: r for r in sql("SELECT kind, usdt, rub FROM ps.purchases WHERE account_id=$1", aid)}
+        assert set(buy) == {"plus", "account"} and float(buy["plus"]["usdt"]) == 59.5
+        assert buy["plus"]["rub"] == ps.money(D("59.5") * RATE) and float(buy["account"]["usdt"]) == 0.5
+        d = c.get("/api/ps/sheet").json()
+        assert d["counts"] == {"all": 1, "active": 1, "free": 1} and d["more"] is False
+        r = d["rows"][0]
+        assert (r["login"], r["tariff"], r["term"], r["ea"], r["free_slots"], r["codes_left"]) == ("s1@ps.test", "deluxe", 12, False, 4, 3)
+        assert [r[f"s{n}_console"] for n in (1, 2, 3, 4)] == ["ps4", "ps4", "ps5", "ps5"] and r["status"] == "free"
+        # ручная продажа: вписал клиента — место занято, срок 12 мес с сегодня, код выдан
+        r = cell(aid, "s1_client", "Пётр").json()
+        assert (r["s1_client"], r["s1_months"], r["s1_from"], r["s1_until"]) == ("Пётр", 12, t.isoformat(), ps.add_months(t, 12).isoformat())
+        assert (r["s1_code"], r["codes_left"], r["free_slots"], r["s1_basis"]) == ("aaa111", 2, 3, "")
+        r = cell(aid, "s1_months", "6").json()
+        assert r["s1_until"] == ps.add_months(t, 6).isoformat()
+        r = cell(aid, "s1_from", "2026-12-01").json()
+        assert (r["s1_from"], r["s1_until"]) == ("2026-12-01", "2027-06-01")
+        assert cell(aid, "s1_basis", "замена").json()["s1_basis"] == "замена"
+        assert sql("SELECT kind FROM ps.issues WHERE account_id=$1 AND n=1", aid)[0]["kind"] == "replacement"
+        assert cell(aid, "s1_basis", "плохо").status_code == 400
+        assert cell(aid, "s2_from", "2026-12-01").status_code == 409       # место свободно — сначала клиент
+        assert cell(aid, "s5_client", "X").status_code == 404
+        assert cell(aid, "free_slots", 1).status_code == 400 and cell(aid, "s1_until", "2027-01-01").status_code == 400
+        # оплаченный заказ бота, которому не хватило места: вписали клиента и его чат — место уходит этому заказу
+        paid = sql("INSERT INTO ps.orders (shop, chat_id, sku, price_rub, amount, status, paid_at, created_by) VALUES "
+                   "('PREMIUM MARKET', 'u2i-paid1', 'UA-P3-PS5-D-12', 2890, 2890, 'paid', now(), 'бот') RETURNING id")[0]["id"]
+        sql("INSERT INTO ps.payments (order_id, kind, amount) VALUES ($1, 'in', 2890)", paid)
+        ok(cell(aid, "s3_client", "Иван"))
+        r = cell(aid, "s3_chat", "https://www.avito.ru/profile/messenger/channel/u2i-paid1?x=1").json()
+        assert (r["s3_chat"], r["s3_client"]) == ("u2i-paid1", "Иван")
+        o = sql("SELECT status, client FROM ps.orders WHERE id=$1", paid)[0]
+        assert (o["status"], o["client"]) == ("issued", "Иван")
+        assert sql("SELECT order_id FROM ps.issues WHERE account_id=$1 AND n=3 AND ended_at IS NULL", aid)[0]["order_id"] == paid
+        assert sql("SELECT count(*) AS n FROM ps.orders WHERE note=$1", panel_ps.MANUAL)[0]["n"] == 1    # ручной заказ места 3 удалён
+        # поиск и вкладки
+        assert [x["id"] for x in c.get("/api/ps/sheet?q=пётр").json()["rows"]] == [aid]
+        assert c.get("/api/ps/sheet?q=zzz").json()["rows"] == []
+        assert c.get("/api/ps/sheet?view=free&sort=free_slots&dir=desc").json()["rows"][0]["free_slots"] == 2
+        # срок, тариф, EA — текущий период и закупка по прайсу тем же курсом
+        r = cell(aid, "term", "3").json()
+        assert (r["term"], r["until"]) == (3, ps.add_months(t, 3).isoformat())
+        plus = lambda: sql("SELECT usdt, rub FROM ps.purchases WHERE account_id=$1 AND kind='plus'", aid)[0]
+        assert float(plus()["usdt"]) == 26.0 and plus()["rub"] == ps.money(D("26") * RATE)
+        assert cell(aid, "tariff", "extra").json()["tariff"] == "extra" and float(plus()["usdt"]) == 23.0
+        assert cell(aid, "tariff", "gold").status_code == 400 and cell(aid, "term", "40").status_code == 400
+        assert cell(aid, "ea", True).json()["ea"] is True        # EA Play на 3 мес в прайсе нет — закупки EA нет
+        assert not sql("SELECT 1 FROM ps.purchases WHERE account_id=$1 AND kind='ea'", aid)
+        r = cell(aid, "term", "12").json()
+        assert r["ea"] is True and float(plus()["usdt"]) == 52.5
+        assert float(sql("SELECT usdt FROM ps.purchases WHERE account_id=$1 AND kind='ea'", aid)[0]["usdt"]) == 20.5
+        assert cell(aid, "ea", False).json()["ea"] is False
+        assert not sql("SELECT 1 FROM ps.cycles WHERE account_id=$1 AND component='ea'", aid)
+        assert not sql("SELECT 1 FROM ps.purchases WHERE account_id=$1 AND kind='ea'", aid)
+        r = cell(aid, "activated", "2026-12-10").json()
+        assert (r["activated"], r["until"]) == ("2026-12-10", "2027-12-10")
+        # закупку, внесённую рублями, пересчёт не трогает
+        aid2 = c.post("/api/ps/accounts", json={"login": "s2@ps.test", "plus": {"rub": 5000}}).json()["id"]
+        ok(cell(aid2, "term", "3"))
+        assert sql("SELECT rub FROM ps.purchases WHERE account_id=$1 AND kind='plus'", aid2)[0]["rub"] == 5000
+        assert cell(aid2, "login", "S1@ps.test").status_code == 409
+        ok(cell(aid2, "password", "новый"))
+        assert sql("SELECT detail FROM ps.log WHERE what='таблица' ORDER BY id DESC LIMIT 1")[0]["detail"].find("***") > 0
+        # списание: с клиентами нельзя; стёр клиентов — места свободны, списал — не в «Действующих»
+        assert cell(aid, "written_off", True).status_code == 409
+        ok(cell(aid, "s1_client", None))
+        r = cell(aid, "s3_client", "").json()
+        assert r["free_slots"] == 4 and "s1_client" not in r
+        assert cell(aid, "written_off", True).json()["status"] == "off"
+        assert c.get("/api/ps/sheet").json()["counts"] == {"all": 2, "active": 1, "free": 1}
+        assert cell(aid, "s2_client", "Аня").status_code == 409            # списана — не выдаём
+        assert cell(aid, "written_off", False).json()["written_off"] is False
+        assert c.get("/api/ps").status_code == 200                          # старый обзор живой (бот и «Расходы»)

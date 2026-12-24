@@ -501,6 +501,8 @@ CREATE TABLE IF NOT EXISTS ps.issues (
   extra_cost numeric(12,2) NOT NULL DEFAULT 0, created_by text,
   FOREIGN KEY (account_id, n) REFERENCES ps.places);
 CREATE UNIQUE INDEX IF NOT EXISTS issues_place_busy ON ps.issues (account_id, n) WHERE ended_at IS NULL;
+-- основание места, как в таблице Xbox (24.12): пусто — продажа, «замена», «без оплаты»
+ALTER TABLE ps.issues ADD COLUMN IF NOT EXISTS basis text;
 -- деньги по заказу: оплата и возвраты отдельными строками; повторный импорт той же оплаты — по external_id
 CREATE TABLE IF NOT EXISTS ps.payments (
   id serial PRIMARY KEY, order_id int NOT NULL REFERENCES ps.orders ON DELETE CASCADE,

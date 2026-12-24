@@ -132,7 +132,7 @@ def test_settle_issue_real_db():
             # места нет (PS5 + EA Play): оплата в кабинете, клиенту «оплату получили», владельцу — выдать вручную
             o2 = await _order(db, "u2i-ps2", ps.sku("ps5", "deluxe", True), 3690)
             _, place2, lines2 = await sales.settle(db, o2["id"], "owner", "Доступ пришлём утром.")
-            assert place2 is None and any("Нет свободного места PS5" in x and "Выдайте в кабинете" in x for x in lines2)
+            assert place2 is None and any("Нет свободного места PS5" in x and "в «Учётках» PS впишите клиента" in x for x in lines2)
             assert await db.fetchval("SELECT status FROM ps.orders WHERE chat_id='u2i-ps2'") == "paid"
             assert await db.fetchval("SELECT text FROM gateway.outbox WHERE chat_id='u2i-ps2'") == \
                 f"{sales.PAID} Доступ пришлём утром."

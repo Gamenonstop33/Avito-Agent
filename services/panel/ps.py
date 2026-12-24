@@ -1,8 +1,9 @@
 """Кабинет «PlayStation» (23.12, Леонид: «подготовь пока доп кабинет для пс, таблицу в бд, правила и прочее»): прайс,
 кошелёк USDT, учётки PS с местами, резервными кодами и периодами подписок, закупки, заказы, выдача и замены, итоги.
-Правила учёта — shared/ps.py. С 24.12 продаёт и бот (заказ, оплата, выдача — shared/ps_sale.py); отсюда — ручные
-заказы, выдача и замены кнопками."""
+Правила учёта — shared/ps.py. С 24.12 продаёт и бот (заказ, оплата, выдача — shared/ps_sale.py). В кабинете «Учётки»
+PS — таблица, как у Xbox (/sheet): ручную продажу и замену Макс вписывает сам; заказы и прайс на экране не показываем."""
 import json
+import re
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -16,6 +17,7 @@ from shared import ps, ps_sale, replace
 router = APIRouter(prefix="/api/ps")
 MSK = timezone(timedelta(hours=3))
 SCHEMA = ps.SCHEMA
+_MSK = "AT TIME ZONE 'Europe/Moscow'"
 NS = {shop: crm.replace("crm", "") for shop, crm, _, _ in SHOPS}     # GameNonStop — '', PREMIUM MARKET — '2'
 # объявления PlayStation — по названию (как bidder_market._subscription отсекает их от Xbox)
 PS_TITLE = r"(playstation|play\s*station|\mps\s*[45]\M|ps\s*plus|плейст[еэ]йш)"
@@ -278,6 +280,12 @@ async def add_account(body: AccountIn, u=Depends(user), d=Depends(db)):
     except ValueError as e:
         raise HTTPException(400, str(e))
     rate = body.rate or await rate_now(d)
+    # суммы не прислали — закупка по прайсу поставщика из «Расходов» (как прайс закупки у Xbox): USDT × курс
+    sup = await setting(d, "supplier", ps.DEFAULT_SUPPLIER)
+    auto = lambda c, item, m: c if c.usdt is not None or c.rub is not None else \
+        Cost(usdt=ps.supplier_cost(sup, body.region, item, m))
+    body.plus, body.ea_cost = auto(body.plus, body.tariff, body.months), auto(body.ea_cost, "ea", body.months)
+    body.account = auto(body.account, "account", 12)
     async with d.acquire() as con, con.transaction():
         await con.execute(ps_sale.LOCK)
         if await con.fetchval("SELECT 1 FROM ps.accounts WHERE lower(login)=lower($1)", body.login.strip()):
@@ -416,6 +424,270 @@ async def code_2fa(aid: int, u=Depends(user), d=Depends(db)):
     code, left = ps.totp(s)
     await log(d, u["login"], "показан код 2FA", aid)
     return {"code": code, "left": left}
+
+
+# ---------- таблица учёток: как «Учётки» Xbox (24.12, Леонид: «то же самое, как в хбокс, только с небольшими правками»;
+# «если макс продаст вручную, заполнит таблицу сам»). Строка — учётка, места 1–2 — PS4, 3–4 — PS5; правка по ячейке.
+# Вписал клиента в пустое место — выдача «вручную в таблице» (заказ без оплаты: деньги ручной продажи кабинет не знает),
+# стёр клиента — место свободно. Срок, «Активирована», тариф и EA меняют текущий период подписки; закупка по прайсу
+# поставщика пересчитывается по тому же курсу.
+SHEET_BASIS = ("", "замена", "без оплаты")
+MANUAL = "вручную в таблице"
+SHEET_VIEWS = ("active", "free", "all")
+SLOT_FIELDS = ("client", "from", "months", "until", "chat", "basis", "code")
+CHAT_RE = re.compile(r"u2[a-z]-[A-Za-z0-9_~-]+")
+
+
+def term_of(a: date, b: date) -> int:
+    for n in range(1, 37):
+        if ps.add_months(a, n) == b:
+            return n
+    return max(1, round((b - a).days / 30.44))
+
+
+async def sheet_rows(con, only: int | None = None) -> list[dict]:
+    t = today()
+    arg = [only] if only else []
+    accs = await con.fetch("SELECT id, login, password, region, status, note FROM ps.accounts"
+                           + (" WHERE id=$1" if only else "") + " ORDER BY id", *arg)
+    ids = [a["id"] for a in accs]
+    cyc: dict[int, dict] = {}
+    for c in await con.fetch("SELECT * FROM ps.cycles WHERE account_id = ANY($1::int[]) ORDER BY ends_on, id", ids):
+        cyc.setdefault(c["account_id"], {})[c["component"]] = c          # последний по сроку — текущий
+    places: dict[int, list] = {}
+    for p in await con.fetch("SELECT account_id, n, console FROM ps.places WHERE account_id = ANY($1::int[]) ORDER BY n", ids):
+        places.setdefault(p["account_id"], []).append(p)
+    busy = {(r["account_id"], r["n"]): r for r in await con.fetch(
+        f"SELECT i.account_id, i.n, i.until, i.kind, i.basis, (i.issued_at {_MSK})::date AS from_, o.client, o.chat_id, "
+        "o.months, c.code FROM ps.issues i JOIN ps.orders o ON o.id = i.order_id "
+        "LEFT JOIN ps.codes c ON c.issue_id = i.id WHERE i.ended_at IS NULL AND i.account_id = ANY($1::int[])", ids)}
+    codes = {r["account_id"]: r["n"] for r in await con.fetch(
+        "SELECT account_id, count(*) AS n FROM ps.codes WHERE used_at IS NULL AND account_id = ANY($1::int[]) GROUP BY 1", ids)}
+    rows = []
+    for a in accs:
+        plus, ea = cyc.get(a["id"], {}).get("plus"), cyc.get(a["id"], {}).get("ea")
+        r = {"id": a["id"], "login": a["login"], "password": a["password"], "region": a["region"], "note": a["note"],
+             "tariff": plus["tariff"] if plus else None,
+             "ea": bool(plus and ea and ea["ends_on"] >= plus["ends_on"]),
+             "term": term_of(plus["starts_on"], plus["ends_on"]) if plus else None,
+             "activated": plus["starts_on"] if plus else None, "until": plus["ends_on"] if plus else None,
+             "codes_left": codes.get(a["id"], 0), "written_off": a["status"] == "off"}
+        free = 0
+        for p in places.get(a["id"], []):
+            b, k = busy.get((a["id"], p["n"])), f"s{p['n']}_"
+            r[k + "console"] = p["console"]
+            if b:
+                r |= {k + "client": b["client"] or "", k + "from": b["from_"], k + "months": b["months"], k + "until": b["until"],
+                      k + "chat": b["chat_id"], k + "code": b["code"],
+                      k + "basis": b["basis"] or ("замена" if b["kind"] == "replacement" else "")}
+            else:
+                free += 1
+        r["free_slots"] = free
+        r["status"] = "off" if r["written_off"] else "free" if free and r["until"] and r["until"] >= t else "busy"
+        rows.append(r)
+    return rows
+
+
+def _sheet_key(r: dict, key: str):
+    v = r.get(key)
+    return (v is None or v == "", str(v).lower() if isinstance(v, str) else v if v is not None else 0)
+
+
+@router.get("/sheet")
+async def sheet(view: str = "active", q: str = "", sort: str = "", dir: str = "asc", u=Depends(user), d=Depends(db)):
+    rows = await sheet_rows(d)
+    counts = {"all": len(rows), "active": sum(not r["written_off"] for r in rows),
+              "free": sum(r["status"] == "free" for r in rows)}
+    view = view if view in SHEET_VIEWS else "active"
+    rows = [r for r in rows if view == "all" or (view == "active" and not r["written_off"]) or
+            (view == "free" and r["status"] == "free")]
+    q = q.strip().lower()
+    if q:
+        hay = lambda r: " ".join(str(r.get(k) or "") for k in r if k in ("login", "note") or
+                                 k.endswith(("_client", "_chat"))).lower()
+        rows = [r for r in rows if str(r["id"]) == q or q in hay(r)]
+    if sort and rows:
+        rows.sort(key=lambda r: _sheet_key(r, sort), reverse=dir == "desc")
+    return {"rows": rows, "more": False, "counts": counts}
+
+
+class CellIn(BaseModel):
+    field: str
+    value: str | int | float | bool | None = None
+
+
+async def _reprice(con, a, cycle, kind: str, who: str) -> None:
+    """Закупка периода по прайсу поставщика: срок или тариф поменяли — USDT по прайсу × курс той же закупки.
+    Закупку, внесённую рублями (не по прайсу), не трогаем."""
+    sup = await setting(con, "supplier", ps.DEFAULT_SUPPLIER)
+    item = cycle["tariff"] if kind == "plus" else "ea"
+    usdt = ps.supplier_cost(sup, a["region"], item, term_of(cycle["starts_on"], cycle["ends_on"]))
+    p = await con.fetchrow("SELECT id, usdt, rate FROM ps.purchases WHERE cycle_id=$1 AND kind=$2 ORDER BY id LIMIT 1",
+                           cycle["id"], kind)
+    if p and p["usdt"] is None:
+        return
+    rate = p["rate"] if p and p["rate"] else await rate_now(con)
+    if p:
+        await con.execute("UPDATE ps.purchases SET usdt=$2, rate=$3, rub=$4 WHERE id=$1", p["id"], dec(usdt),
+                          dec(rate), ps.money(Decimal(str(usdt)) * Decimal(str(rate))) if usdt is not None else Decimal(0))
+    elif usdt is not None:
+        await add_purchase(con, a["id"], kind, Cost(usdt=usdt), rate, who, cycle["id"])
+
+
+async def _set_period(con, a, field: str, value, who: str) -> None:
+    plus = await con.fetchrow("SELECT * FROM ps.cycles WHERE account_id=$1 AND component='plus' "
+                              "ORDER BY ends_on DESC, id DESC LIMIT 1 FOR UPDATE", a["id"])
+    if not plus:
+        raise HTTPException(409, "У учётки нет подписки — добавьте её заново")
+    ea = await con.fetchrow("SELECT * FROM ps.cycles WHERE account_id=$1 AND component='ea' AND ends_on >= $2 "
+                            "ORDER BY ends_on DESC, id DESC LIMIT 1 FOR UPDATE", a["id"], plus["ends_on"])
+    start, months, tariff = plus["starts_on"], term_of(plus["starts_on"], plus["ends_on"]), plus["tariff"]
+    try:
+        if field == "tariff":
+            if value not in ps.TARIFFS:
+                raise ValueError
+            tariff = value
+        elif field == "term":
+            months = int(value)
+            if not 1 <= months <= 24:
+                raise ValueError
+        elif field == "activated":
+            start = date.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        raise HTTPException(400, {"tariff": "тариф: deluxe, extra или essential", "term": "срок — от 1 до 24 месяцев",
+                                  "activated": "дата активации: ГГГГ-ММ-ДД"}.get(field, "неверное значение"))
+    end = ps.add_months(start, months)
+    plus = await con.fetchrow("UPDATE ps.cycles SET tariff=$2, starts_on=$3, ends_on=$4 WHERE id=$1 RETURNING *",
+                              plus["id"], tariff, start, end)
+    await _reprice(con, a, plus, "plus", who)
+    want_ea = bool(value) if field == "ea" else ea is not None
+    if want_ea and ea:
+        ea = await con.fetchrow("UPDATE ps.cycles SET starts_on=$2, ends_on=$3 WHERE id=$1 RETURNING *", ea["id"], start, end)
+        await _reprice(con, a, ea, "ea", who)
+    elif want_ea:
+        ea = await con.fetchrow("INSERT INTO ps.cycles (account_id, component, starts_on, ends_on) VALUES ($1,'ea',$2,$3) "
+                                "RETURNING *", a["id"], start, end)
+        await _reprice(con, a, ea, "ea", who)
+    elif ea:
+        await con.execute("DELETE FROM ps.purchases WHERE cycle_id=$1", ea["id"])
+        await con.execute("DELETE FROM ps.cycles WHERE id=$1", ea["id"])
+
+
+async def _set_slot(con, a, n: int, what: str, value, who: str) -> None:
+    place = await con.fetchrow("SELECT * FROM ps.places WHERE account_id=$1 AND n=$2", a["id"], n)
+    if not place:
+        raise HTTPException(404, f"На учётке №{a['id']} нет места {n}")
+    iss = await con.fetchrow(
+        "SELECT i.*, o.months, o.created_by AS order_by, (SELECT count(*) FROM ps.payments p WHERE p.order_id = o.id) AS pays "
+        "FROM ps.issues i JOIN ps.orders o ON o.id = i.order_id WHERE i.account_id=$1 AND i.n=$2 AND i.ended_at IS NULL "
+        "FOR UPDATE OF i", a["id"], n)
+    text = str(value).strip() if value is not None else ""
+    if what == "client":
+        if not text:
+            if iss:
+                await con.execute("UPDATE ps.issues SET ended_at=now() WHERE id=$1", iss["id"])
+            return
+        if iss:
+            await con.execute("UPDATE ps.orders SET client=$2 WHERE id=$1", iss["order_id"], text)
+            return
+        if a["status"] != "active":
+            raise HTTPException(409, f"Учётка №{a['id']} списана")
+        plus = await con.fetchrow("SELECT * FROM ps.cycles WHERE account_id=$1 AND component='plus' "
+                                  "ORDER BY ends_on DESC, id DESC LIMIT 1", a["id"])
+        has_ea = bool(plus) and bool(await con.fetchval(
+            "SELECT 1 FROM ps.cycles WHERE account_id=$1 AND component='ea' AND ends_on >= $2", a["id"], plus["ends_on"]))
+        tariff = plus["tariff"] if plus else "deluxe"
+        code = ps.sku(place["console"], tariff, has_ea)
+        await con.execute("INSERT INTO ps.skus (sku, console, tariff, ea, show) VALUES ($1,$2,$3,$4,'off') "
+                          "ON CONFLICT DO NOTHING", code, place["console"], tariff, has_ea)
+        start, months = today(), 12
+        until = ps.add_months(start, months)
+        oid = await con.fetchval(
+            "INSERT INTO ps.orders (shop, client, sku, price_rub, amount, months, status, issued_at, until, created_by, note) "
+            "VALUES ('', $1, $2, 0, 0, $3, 'issued', now(), $4, $5, $6) RETURNING id", text, code, months, until, who, MANUAL)
+        iid = await con.fetchval("INSERT INTO ps.issues (order_id, account_id, n, kind, until, created_by) "
+                                 "VALUES ($1,$2,$3,'first',$4,$5) RETURNING id", oid, a["id"], n, until, who)
+        await con.execute("UPDATE ps.codes SET used_at=now(), issue_id=$2 WHERE id = (SELECT id FROM ps.codes "
+                          "WHERE account_id=$1 AND used_at IS NULL ORDER BY id LIMIT 1)", a["id"], iid)
+        return
+    if not iss:
+        raise HTTPException(409, "Место свободно — сначала впишите клиента")
+    try:
+        if what == "from":
+            start = date.fromisoformat(text)
+            until = ps.add_months(start, iss["months"])
+            await con.execute("UPDATE ps.issues SET issued_at=$2, until=$3 WHERE id=$1", iss["id"],
+                              datetime.combine(start, datetime.min.time().replace(hour=12), MSK), until)
+            await con.execute("UPDATE ps.orders SET until=$2 WHERE id=$1", iss["order_id"], until)
+        elif what == "months":
+            months = int(text)
+            if not 1 <= months <= 36:
+                raise ValueError
+            until = ps.add_months(iss["issued_at"].astimezone(MSK).date(), months)
+            await con.execute("UPDATE ps.issues SET until=$2 WHERE id=$1", iss["id"], until)
+            await con.execute("UPDATE ps.orders SET months=$2, until=$3 WHERE id=$1", iss["order_id"], months, until)
+        elif what == "chat":
+            m = CHAT_RE.search(text)
+            chat = m.group(0) if m else text or None
+            await con.execute("UPDATE ps.orders SET chat_id=$2 WHERE id=$1", iss["order_id"], chat)
+            # оплаченный заказ бота, которому не хватило места: вписали его чат — место уходит этому заказу
+            if chat and iss["order_by"] != ps_sale.BOT and not iss["pays"]:
+                paid = await con.fetchrow(
+                    "SELECT o.id FROM ps.orders o WHERE o.chat_id=$1 AND o.status='paid' AND o.id<>$2 AND NOT EXISTS "
+                    "(SELECT 1 FROM ps.issues i WHERE i.order_id = o.id AND i.ended_at IS NULL) ORDER BY o.paid_at LIMIT 1",
+                    chat, iss["order_id"])
+                if paid:
+                    manual = await con.fetchrow("SELECT client FROM ps.orders WHERE id=$1", iss["order_id"])
+                    await con.execute("UPDATE ps.issues SET order_id=$2 WHERE id=$1", iss["id"], paid["id"])
+                    await con.execute("UPDATE ps.orders SET status='issued', issued_at=now(), until=$2, "
+                                      "client=coalesce(nullif(client, ''), $3) WHERE id=$1", paid["id"], iss["until"],
+                                      manual["client"])
+                    await con.execute("DELETE FROM ps.orders WHERE id=$1", iss["order_id"])
+        elif what == "basis":
+            if text not in SHEET_BASIS:
+                raise ValueError
+            await con.execute("UPDATE ps.issues SET basis=$2, kind=$3 WHERE id=$1", iss["id"], text or None,
+                              "replacement" if text == "замена" else "first")
+        else:
+            raise HTTPException(400, "Эту колонку кабинет считает сам")
+    except (TypeError, ValueError):
+        raise HTTPException(400, {"from": "дата: ГГГГ-ММ-ДД", "months": "месяцев — от 1 до 36",
+                                  "basis": "основание: пусто, «замена» или «без оплаты»"}.get(what, "неверное значение"))
+
+
+@router.patch("/sheet/{aid}")
+async def sheet_cell(aid: int, body: CellIn, u=Depends(user), d=Depends(db)):
+    f, v = body.field, body.value
+    async with d.acquire() as con, con.transaction():
+        await con.execute(ps_sale.LOCK)
+        a = await con.fetchrow("SELECT * FROM ps.accounts WHERE id=$1 FOR UPDATE", aid)
+        if not a:
+            raise HTTPException(404, "нет такой учётки")
+        text = str(v).strip() if v is not None and str(v).strip() else None
+        if f == "login":
+            if not text or len(text) < 3:
+                raise HTTPException(400, "почта учётки — от 3 символов")
+            if await con.fetchval("SELECT 1 FROM ps.accounts WHERE lower(login)=lower($1) AND id<>$2", text, aid):
+                raise HTTPException(409, "Такая учётка уже есть")
+            await con.execute("UPDATE ps.accounts SET login=$2 WHERE id=$1", aid, text)
+        elif f in ("password", "note"):
+            await con.execute(f"UPDATE ps.accounts SET {f}=$2 WHERE id=$1", aid, text)
+        elif f == "written_off":
+            if v in (True, "true", 1, "1"):
+                busy = await con.fetchval("SELECT count(*) FROM ps.issues WHERE account_id=$1 AND ended_at IS NULL", aid)
+                if busy:
+                    raise HTTPException(409, f"На учётке {busy} клиентов — сначала перенесите их на другую")
+                await con.execute("UPDATE ps.accounts SET status='off', off_at=now() WHERE id=$1", aid)
+            else:
+                await con.execute("UPDATE ps.accounts SET status='active', off_at=NULL WHERE id=$1", aid)
+        elif f in ("tariff", "term", "activated", "ea"):
+            await _set_period(con, a, f, v if f != "ea" else v in (True, "true", 1, "1"), u["login"])
+        elif (m := re.fullmatch(r"s(\d)_(\w+)", f)) and m.group(2) in SLOT_FIELDS:
+            await _set_slot(con, a, int(m.group(1)), m.group(2), v, u["login"])
+        else:
+            raise HTTPException(400, "Эту колонку кабинет считает сам")
+        await log(con, u["login"], "таблица", aid, {"field": f, "value": "***" if f == "password" else v})
+    return (await sheet_rows(d, aid))[0]
 
 
 # ---------- заказы ----------
