@@ -13,7 +13,7 @@ RATE = ps.batch_rate(D("84.40"), D("0.985"))   # ТЗ стр. 2: котиров�
 
 
 def test_rate_and_purchase_rub():
-    assert RATE == D("85.68527919")
+    assert RATE == D("85.68527919") == ps.DEFAULT_RATE        # курс по умолчанию в «Расходах» PS (24.12)
     assert ps.money(D("60") * RATE) == D("5141.12")          # D: 59,5 + 0,5
     assert ps.money(D("80.5") * RATE) == D("6897.66")        # D+EA
     assert ps.money(D("53") * RATE) == D("4541.32")          # X
@@ -197,10 +197,15 @@ def test_panel_flow_real_db(monkeypatch):
         ok = lambda r: (r.status_code == 200) or pytest.fail(f"{r.status_code} {r.text}")
         d = c.get("/api/ps").json()
         assert len(d["prices"]) == 8 and {p["sku"]: p["price_rub"] for p in d["prices"]}["UA-P3-PS5-D-EA-12"] == 3690
-        # без пополнений курс неизвестен — закупка в USDT не проходит
-        r = c.post("/api/ps/accounts", json={"login": "a1@ps.test", "plus": {"usdt": 59.5}})
-        assert r.status_code == 409 and "Курс" in r.json()["detail"]
-        ok(c.post("/api/ps/topups", json={"rub": 8440, "usdt": 98.5, "source": "WhiteBird"}))
+        # курс USDT — одна настройка (24.12): по умолчанию пример ТЗ, правится в «Расходах»; не число — нельзя
+        assert float(d["rate"]) == float(RATE)
+        assert c.put("/api/ps/settings/rate", json={"value": {"x": 1}}).status_code == 400
+        assert c.put("/api/ps/settings/rate", json={"value": 0.5}).status_code == 400
+        assert c.put("/api/ps/settings/supplier", json={"value": 85}).status_code == 400
+        ok(c.put("/api/ps/settings/rate", json={"value": 90}))
+        assert float(c.get("/api/ps").json()["rate"]) == 90
+        ok(c.put("/api/ps/settings/rate", json={"value": float(RATE)}))
+        ok(c.post("/api/ps/topups", json={"rub": 8440, "usdt": 98.5, "source": "WhiteBird"}))   # старые пополнения — в итоги
         # сообщение поставщика → поля формы; сохраняется только кнопкой «Добавить учётку»
         assert c.post("/api/ps/accounts/parse", json={"text": "привет"}).status_code == 400
         f = c.post("/api/ps/accounts/parse", json={"text": SUPPLIER_MSG}).json()
@@ -213,7 +218,7 @@ def test_panel_flow_real_db(monkeypatch):
         acc = d["accounts"][0]
         assert acc["codes_left"] == 3 and float(acc["cost"]) == 6897.66 and len(acc["places"]) == 4 and acc["has_2fa"]
         assert not {"password", "mail_password", "totp", "birthday"} & set(acc)              # в списке секретов нет
-        assert d["free"] == {"ps4:deluxe+ea": 2, "ps5:deluxe+ea": 2} and round(d["wallet"]["usdt"], 4) == 18.0
+        assert d["free"] == {"ps4:deluxe+ea": 2, "ps5:deluxe+ea": 2} and "wallet" not in d
         # заказ из чата PREMIUM: магазин и клиент — из чата
         ok(c.post("/api/ps/orders", json={"sku": "UA-P3-PS5-D-EA-12", "chat": "https://www.avito.ru/x/u2i-ps1", "paid": True}))
         o = c.get("/api/ps").json()["orders"][0]

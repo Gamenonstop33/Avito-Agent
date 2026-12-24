@@ -443,3 +443,14 @@ a.tile-link { color: inherit; text-decoration: none; } a.tile-link:hover { borde
   .nav-head span { font-size: 10px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
   .nav-head .chev { display: none; }
 }
+/* правка действующих объявлений (Карточки) */
+.ads-edit > summary { cursor: pointer; }
+.ads-edit[open] > summary { margin-bottom: 10px; }
+.ads-editor { margin-bottom: 12px; }
+.ads-editor h3 { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.ads-close { margin-left: auto; }
+.ads-state { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 0 0 10px; }
+.ads-photos figure, .ads-photos img, .ads-photos .cards-ph { width: 160px; }
+.ads-add { cursor: pointer; }
+.ads-add:hover { border-color: var(--accent); color: var(--text); }
+.ads-bid { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }

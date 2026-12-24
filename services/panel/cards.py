@@ -131,6 +131,17 @@ CREATE TABLE IF NOT EXISTS cards.uploads (
     ads int, new_keys text[], removed_keys text[], fees jsonb, note text, done_at timestamptz);
 CREATE TABLE IF NOT EXISTS cards.log (
     id bigserial PRIMARY KEY, at timestamptz NOT NULL DEFAULT now(), who text, what text, ref text, detail jsonb);
+-- правка действующих объявлений из кабинета (adedit.py): null — поле не меняем; images — [{"url"} | {"photo": id}]
+CREATE TABLE IF NOT EXISTS cards.edits (
+    id bigserial PRIMARY KEY, shop text NOT NULL, avito_id bigint NOT NULL, ad_key text NOT NULL,
+    title text, description text, price int, images jsonb,
+    status text NOT NULL DEFAULT 'pending',   -- pending sent done failed
+    upload_id bigint, error text, created_by text,
+    created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), done_at timestamptz);
+CREATE UNIQUE INDEX IF NOT EXISTS edits_pending ON cards.edits (avito_id) WHERE status = 'pending';
+CREATE TABLE IF NOT EXISTS cards.edit_photos (
+    id bigserial PRIMARY KEY, shop text NOT NULL, path text NOT NULL, url text, created_by text,
+    created_at timestamptz NOT NULL DEFAULT now());
 """
 
 
@@ -275,10 +286,11 @@ def new_ad(tpl: ET.Element, c: dict) -> ET.Element:
 
 
 def build_feed(old_xml: bytes, active: dict[int, dict], id_map: dict[str, int], remove: set[str],
-               ours: dict[str, dict], new: list[dict]) -> tuple[bytes, dict]:
+               ours: dict[str, dict], new: list[dict], edits: dict[str, dict] | None = None) -> tuple[bytes, dict]:
     """Новый фид магазина. active — действующие объявления Avito {avito_id: {title, price}}; id_map — Id из фида → avito_id
     (для строк без AvitoId); remove — Id, которые снимаем; ours — наши живые карточки {Id: {title, description, price_rub,
-    images}} (правки из кабинета); new — одобренные новые (поля как в new_ad + product).
+    images}} (правки из кабинета); new — одобренные новые (поля как в new_ad + product); edits — правки действующих
+    объявлений из кабинета {Id: {title, description, price, images}}, None — поле не трогаем (adedit.py).
     Строка остаётся, только если объявление сейчас активно: закрытые и истёкшие не воскрешаем (с оплатой)."""
     root = ET.fromstring(old_xml)
     out = ET.Element("Ads", dict(root.attrib) or {"formatVersion": "3", "target": "Avito.ru"})
@@ -309,6 +321,15 @@ def build_feed(old_xml: bytes, active: dict[int, dict], id_map: dict[str, int], 
                 if v not in (None, "") and (ad.findtext(tag) or "") != str(v):
                     _set(ad, tag, str(v))
                     st["changed"].append((aid, tag))
+        e = (edits or {}).get(aid)
+        if e:
+            for tag, key in (("Title", "title"), ("Description", "description"), ("Price", "price")):
+                if e.get(key) not in (None, "") and (ad.findtext(tag) or "") != str(e[key]):
+                    _set(ad, tag, str(e[key]))
+                    st["changed"].append((aid, tag))
+            if e.get("images") and [i.get("url") for i in ad.findall("Images/Image")] != e["images"]:
+                _images(ad, e["images"])
+                st["changed"].append((aid, "Images"))
         out.append(ad)
         st["kept"].append(aid)
     for c in new:
@@ -678,11 +699,13 @@ async def publish(d, shop: str, cfg: dict) -> None:
                         "publish_at <= now()) ORDER BY id", shop)
     rem = await d.fetch("SELECT * FROM cards.items WHERE shop=$1 AND status='removing'", shop)
     upd = await d.fetch("SELECT * FROM cards.items WHERE shop=$1 AND status='live' AND need_upload", shop)
-    if not (due or rem or upd):
+    started = await d.fetchval("SELECT now()")
+    eds = await d.fetch("SELECT * FROM cards.edits WHERE shop=$1 AND status='pending' ORDER BY id", shop)
+    if not (due or rem or upd or eds):
         return
     if cfg.get("paused") and due:
-        due = []
-        if not (rem or upd):
+        due = []                                                  # пауза — только для новых (оплата не из пакета)
+        if not (rem or upd or eds):
             return
     last = await d.fetchrow("SELECT * FROM cards.uploads WHERE shop=$1 ORDER BY id DESC LIMIT 1", shop)
     if last and (last["status"] == "sent" or last["at"] > datetime.now(timezone.utc) - timedelta(minutes=62)):
@@ -730,7 +753,9 @@ async def publish(d, shop: str, cfg: dict) -> None:
                     continue
                 new.append({"ad_key": c["ad_key"], "product": c["product"], "title": c["title"], "description": c["description"],
                             "price_rub": c["price_rub"], "months": c["months"], "city": c["city"], "images": ims})
-            xml, st = build_feed(old, active, known, {c["ad_key"] for c in rem}, ours, new)
+            from services.panel import adedit
+            edits = await adedit.feed_edits(d, eds, http, s, folder)
+            xml, st = build_feed(old, active, known, {c["ad_key"] for c in rem}, ours, new, edits)
             if len(st["dropped"]) > int(cfg["max_drop"]):
                 raise RuntimeError(f"из фида выпадает {len(st['dropped'])} объявлений (закрыты в Avito?): "
                                    f"{', '.join(st['dropped'][:10])} — выкладка остановлена, проверьте")
@@ -755,6 +780,12 @@ async def publish(d, shop: str, cfg: dict) -> None:
         await d.execute("UPDATE cards.items SET status='publishing', updated_at=now(), error=NULL WHERE ad_key = ANY($1::text[])",
                         st["added"])
         await d.execute("UPDATE cards.items SET need_upload=false WHERE shop=$1 AND status='live' AND need_upload", shop)
+        kept = set(st["kept"])
+        await d.execute("UPDATE cards.edits SET status='sent', upload_id=$2 WHERE id = ANY($1::bigint[]) AND status='pending' "
+                        "AND updated_at <= $3", [e["id"] for e in eds if e["ad_key"] in kept], uid, started)
+        await d.execute("UPDATE cards.edits SET status='failed', done_at=now(), error='объявления больше нет в фиде — закрыто "
+                        "или истекло в Avito' WHERE id = ANY($1::bigint[]) AND status='pending' AND updated_at <= $2",
+                        [e["id"] for e in eds if e["ad_key"] not in kept], started)
         await note(d, "cards", "upload", uid, {"shop": shop, **{k: v for k, v in st.items() if k != "changed"}})
     finally:
         await av.close()
@@ -783,13 +814,19 @@ async def track(d, shop: str, cfg: dict) -> None:
                                 "WHERE id=$1", up["id"])
                 await d.execute("UPDATE cards.items SET status='approved' WHERE ad_key = ANY($1::text[]) AND status='publishing'",
                                 up["new_keys"] or [])
+                await d.execute("UPDATE cards.edits e SET status='pending', upload_id=NULL WHERE upload_id=$1 AND status='sent' "
+                                "AND NOT EXISTS (SELECT 1 FROM cards.edits p WHERE p.avito_id=e.avito_id AND p.status='pending')",
+                                up["id"])
+                await d.execute("UPDATE cards.edits SET status='failed', done_at=now(), error='Avito не начал выгрузку' "
+                                "WHERE upload_id=$1 AND status='sent'", up["id"])
                 await alerts.notify_admins(f"⚠️ Карточки {shop}: Avito за 2 часа не начал выгрузку фида — новые вернул в очередь")
             return
         if up["upload_id"] != uid:
             await d.execute("UPDATE cards.uploads SET upload_id=$2 WHERE id=$1", up["id"], uid)
         keys = list(up["new_keys"] or [])
         live = [r["ad_key"] for r in await d.fetch("SELECT ad_key FROM cards.items WHERE shop=$1 AND status='publishing'", shop)]
-        keys = sorted(set(keys) | set(live))
+        edited = {r["ad_key"] for r in await d.fetch("SELECT ad_key FROM cards.edits WHERE upload_id=$1 AND status='sent'", up["id"])}
+        keys = sorted(set(keys) | set(live) | edited)
         if keys:
             r = await av._req("GET", "/autoload/v4/uploads/current/items", params={"query": ",".join(keys), "perPage": 100})
             for it in r.get("items") or []:
@@ -804,6 +841,12 @@ async def track(d, shop: str, cfg: dict) -> None:
                 elif status in ("blocked", "rejected") or ((it.get("section") or {}).get("slug") or "").startswith("error"):
                     await d.execute("UPDATE cards.items SET status='failed', error=$2 WHERE ad_key=$1 AND status='publishing'",
                                     k, (msgs or status or "ошибка выгрузки")[:500])
+                    if k in edited:
+                        await d.execute("UPDATE cards.edits SET status='failed', done_at=now(), error=$3 WHERE upload_id=$1 "
+                                        "AND ad_key=$2 AND status='sent'", up["id"], k, (msgs or status or "ошибка выгрузки")[:500])
+                if k in edited and msgs:
+                    await d.execute("UPDATE cards.edits SET error=$3 WHERE upload_id=$1 AND ad_key=$2 AND status='sent'",
+                                    up["id"], k, ("Avito: " + msgs)[:500])
         if keys:
             try:
                 f = await av._req("GET", f"/autoload/v2/reports/{uid}/items/fees", params={"ad_ids": ",".join(keys)})
@@ -823,6 +866,7 @@ async def track(d, shop: str, cfg: dict) -> None:
             await d.execute("UPDATE cards.uploads SET status='done', done_at=now() WHERE id=$1", up["id"])
             await d.execute("UPDATE cards.items SET status='removed', removed_at=now() WHERE shop=$1 AND status='removing' "
                             "AND ad_key = ANY($2::text[])", shop, up["removed_keys"] or [])
+            await d.execute("UPDATE cards.edits SET status='done', done_at=now() WHERE upload_id=$1 AND status='sent'", up["id"])
     finally:
         await av.close()
 

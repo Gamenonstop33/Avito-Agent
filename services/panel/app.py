@@ -16,7 +16,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from services.mailin.main import DOMAIN, SCHEMA as MAIL_SCHEMA
-from services.panel import accounts, ads, ai, analytics, auth, bidder, bids, cards, market, market_rounds, mirror, ps, psdb, replacements
+from services.panel import (accounts, adedit, ads, ai, analytics, auth, bidder, bids, cards, market, market_rounds, mirror, ps, psdb,
+                            replacements)
 from services.panel.deps import any_user, db, user
 from shared.db import connect
 
@@ -173,6 +174,7 @@ app.include_router(analytics.router)
 app.include_router(ads.router)
 app.include_router(ai.router)
 app.include_router(bidder.router)
+app.include_router(adedit.router)        # /api/cards/ads — правка действующих объявлений
 app.include_router(cards.router)
 app.include_router(market.router)
 app.include_router(mirror.router)

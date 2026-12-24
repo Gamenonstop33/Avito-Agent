@@ -1,5 +1,6 @@
 // Карточки (24.12): новые объявления — текст и фото делает нейросеть, человек проверяет и жмёт «Выложить»,
 // дальше автозагрузка и ведение по правилу Макса (4 ₽ → 9 ₽ → 18 ₽, без контактов 3 дня или 500 ₽ — снимаем). API — /api/cards.
+// Сверху — правка действующих объявлений (название, цена, описание, фото, ставка), API — /api/cards/ads (adedit.py).
 "use strict";
 
 const CARD_STATUS = { queued: "в очереди", generating: "рисуется", limit: "ждёт лимита", draft: "черновик", failed: "ошибка",
@@ -27,8 +28,9 @@ function cardHtml(s) {
 function cardsView() {
   const page = h("div", { class: "page wide" });
   const body = h("div", {}, h("div", { class: "empty" }, "Загрузка…"));
+  // правка действующих — вне body: body перерисовывается каждые 15 с, пока что-то рисуется, а правку терять нельзя
   page.append(h("div", { class: "page-head" }, h("h1", {}, "Карточки"),
-    h("span", { class: "dates" }, "новые объявления: нейросеть пишет и рисует, вы проверяете, дальше выкладка и ставки сами")), body);
+    h("span", { class: "dates" }, "новые объявления: нейросеть пишет и рисует, вы проверяете, дальше выкладка и ставки сами")), cardsAds(), body);
   let timer = null;
   async function load() {
     clearTimeout(timer);
@@ -280,4 +282,178 @@ function cardsUploads(d) {
         { label: "Снято", val: (u) => (u.removed_keys || []).length }],
       row: (u) => h("tr", {}, h("td", {}, full(u.at)), h("td", {}, u.shop), h("td", {}, ST[u.status] || u.status),
         h("td", {}, num(u.ads)), h("td", {}, num((u.new_keys || []).length)), h("td", {}, num((u.removed_keys || []).length))) }));
+}
+
+// ---------- правка действующих объявлений ----------
+const ADS_OPEN = "cards-ads-open";
+const ADS_EDIT_ST = { pending: "ждёт выкладки", sent: "ушла в Avito", done: "применена", failed: "не прошла" };
+const ADS_FIELD = { title: "название", description: "описание", price: "цена", images: "фото" };
+
+function cardsAds() {
+  const box = h("div", {});
+  const det = h("details", { class: "card ads-edit" },
+    h("summary", {}, h("b", {}, "Действующие объявления"), h("span", { class: "muted" }, " — правка названия, цены, описания, фото и ставки")), box);
+  let loaded = false;
+  det.addEventListener("toggle", () => {
+    try { localStorage.setItem(ADS_OPEN, det.open ? "1" : ""); } catch {}
+    if (det.open && !loaded) { loaded = true; adsLoad(box); }
+  });
+  try { if (localStorage.getItem(ADS_OPEN)) det.open = true; } catch {}
+  return det;
+}
+
+async function adsLoad(box, openId) {
+  box.replaceChildren(h("div", { class: "empty" }, "Загрузка…"));
+  let d;
+  try { d = await api("/api/cards/ads"); } catch (e) { box.replaceChildren(h("div", { class: "empty" }, e.message)); return; }
+  if (d.ps) { box.replaceChildren(h("div", { class: "empty" }, d.ps)); return; }
+  const editor = h("div", {});
+  const q = h("input", { class: "cell-in", placeholder: "поиск: название или номер", style: "max-width:260px" });
+  const shop = cardSel("shop", [["", "Оба магазина"], ...Object.keys(d.next).map((s) => [s, s])], "");
+  const list = h("div", {});
+  const reopen = (id) => adsLoad(box, id);
+  const draw = () => {
+    const s = q.value.trim().toLowerCase();
+    const items = d.items.filter((i) => (!shop.value || i.shop === shop.value) &&
+      (!s || (i.title || "").toLowerCase().includes(s) || String(i.avito_id).includes(s)));
+    list.replaceChildren(adsTable(items, (i) => adsEdit(i.avito_id, editor, reopen)));
+  };
+  q.oninput = draw; shop.onchange = draw;
+  box.replaceChildren(
+    h("div", { class: "card-hint" }, "Цена и ставка меняются в Avito сразу. Название, описание и фото уходят с фидом автозагрузки — " +
+      "не чаще раза в час, в Avito уходит весь фид магазина; правки, сделанные прямо на сайте Avito, перезапишутся. ",
+      Object.entries(d.next).map(([s, t]) => `${s}: ближайшая выкладка ${t}. `).join("")),
+    ...d.errors.map((e) => h("div", { class: "err" }, e)),
+    editor,
+    h("div", { class: "form-row" }, q, shop, h("span", { class: "muted" }, `активных объявлений: ${d.items.length}`)),
+    list);
+  draw();
+  if (openId) adsEdit(openId, editor, reopen);
+}
+
+function adsTable(items, onEdit) {
+  return flatTable({ id: "ads-edit", items,
+    columns: [{ label: "Объявление", val: (i) => i.title || "" }, { label: "Магазин", val: (i) => i.shop }, { label: "Цена", val: (i) => i.price ?? -1 },
+      { label: "Ставка", val: (i) => i.bid ?? -1 }, { label: "Контакты за 7 дней", val: (i) => i.contacts7 }, { label: "Фото", val: (i) => i.photos },
+      { label: "Правка", val: (i) => i.edit?.status || "" }, { label: "" }],
+    row: (i) => h("tr", {},
+      h("td", { class: "wrap", style: "min-width:260px" },
+        i.url ? h("a", { href: i.url, target: "_blank", rel: "noopener" }, i.title || i.avito_id) : (i.title || i.avito_id),
+        h("div", { class: "muted" }, `№${i.avito_id}`, i.card ? ` · новая карточка №${i.card}` : "",
+          i.in_feed === false ? " · выложено на сайте вручную: только цена и ставка" : "")),
+      h("td", {}, i.shop === "GameNonStop" ? "ГНС" : "Премиум"),
+      h("td", {}, i.price != null ? rub(i.price) : "—"),
+      h("td", {}, i.bid != null ? `${num(i.bid)} ₽` : i.mode === "auto" ? "автостратегия" : "—"),
+      h("td", {}, num(i.contacts7)),
+      h("td", {}, i.in_feed ? num(i.photos) : "—"),
+      h("td", { class: "wrap" }, i.edit ? h("span", { class: "badge" + (i.edit.status === "failed" ? " bad" : i.edit.status === "done" ? "" : " warn"),
+        title: i.edit.error || "" }, ADS_EDIT_ST[i.edit.status] || i.edit.status) : ""),
+      h("td", { class: "act" }, h("button", { class: "btn small", onclick: () => onEdit(i) }, "Править"))) });
+}
+
+const readFile = (f) => new Promise((ok, bad) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = bad; r.readAsDataURL(f); });
+
+async function adsEdit(id, box, reopen) {
+  box.replaceChildren(h("div", { class: "card" }, "Загрузка объявления…"));
+  box.scrollIntoView({ behavior: "smooth", block: "start" });
+  let a;
+  try { a = await api(`/api/cards/ads/${id}`); } catch (e) { box.replaceChildren(h("div", { class: "card err" }, e.message)); return; }
+  const locked = !a.in_feed, card = a.card != null, photoEdit = !locked && !card;
+  const title = h("input", { class: "cell-in wide", value: a.title || "", maxlength: 50 });
+  const cnt = h("span", { class: "muted" });
+  const count = () => { cnt.textContent = ` · ${title.value.length}/50`; };
+  title.oninput = count; count();
+  const price = h("input", { class: "cell-in", type: "number", min: 1, step: 1, value: a.price ?? "", style: "width:140px" });
+  const desc = h("textarea", { class: "cell-in wide", rows: 12 }, a.description || "");
+  const preview = h("div", {}, cardHtml(a.description));
+  desc.oninput = () => preview.replaceChildren(cardHtml(desc.value));
+
+  // фото: порядок, убрать, добавить своё (первое — обложка)
+  let imgs = a.images.map((x) => ({ ...x }));
+  const photos = h("div", { class: "cards-photos ads-photos" });
+  const file = h("input", { type: "file", accept: "image/jpeg,image/png,image/webp", multiple: true, hidden: true });
+  const move = (n, k) => { [imgs[n], imgs[n + k]] = [imgs[n + k], imgs[n]]; drawPhotos(); };
+  const drawPhotos = () => photos.replaceChildren(...imgs.map((x, n) => h("figure", {},
+    h("img", { src: x.thumb, loading: "lazy", referrerpolicy: "no-referrer", alt: `фото ${n + 1}`,
+      onerror: (e) => e.target.replaceWith(h("div", { class: "cards-ph" }, h("span", {}, "миниатюра не загрузилась — в Avito фото на месте",
+        x.url ? [" · ", h("a", { href: x.url.replace(/^http:/, "https:"), target: "_blank", rel: "noopener noreferrer" }, "открыть")] : ""))) }),
+    h("figcaption", {}, `${n + 1}${n === 0 ? " · обложка" : ""}`, photoEdit ? [
+      n > 0 ? h("button", { class: "btn small", type: "button", title: "Левее", onclick: () => move(n, -1) }, "←") : "",
+      n < imgs.length - 1 ? h("button", { class: "btn small", type: "button", title: "Правее", onclick: () => move(n, 1) }, "→") : "",
+      h("button", { class: "btn small", type: "button", title: "Убрать фото", onclick: () => {
+        if (imgs.length <= 1) return alert("Нужно хотя бы одно фото");
+        imgs.splice(n, 1); drawPhotos();
+      } }, "✕")] : ""))),
+    photoEdit && imgs.length < 10 ? h("label", { class: "cards-ph ads-add" }, "+ Добавить фото", file) : "");
+  file.onchange = async () => {
+    for (const f of [...file.files].slice(0, 10 - imgs.length)) {
+      try {
+        const p = await api("/api/cards/ads/photo", { method: "POST", body: { shop: a.shop, data: await readFile(f) } });
+        imgs.push({ photo: p.photo, thumb: p.thumb });
+      } catch (e) { alert(`${f.name}: ${e.message}`); }
+    }
+    file.value = ""; drawPhotos();
+  };
+  drawPhotos();
+
+  const save = async (ev) => {
+    const btn = ev.currentTarget;
+    const body = { price: price.value ? Math.round(+price.value) : null };
+    if (!locked) Object.assign(body, { title: title.value, description: desc.value });
+    if (photoEdit) body.images = imgs.map((x) => x.photo ? { photo: x.photo } : { url: x.url });
+    btn.disabled = true;
+    try {
+      const r = await api(`/api/cards/ads/${id}`, { method: "PUT", body });
+      const parts = [];
+      if (r.price === "сразу") parts.push("цена уже в Avito");
+      if (r.price === "с фидом") parts.push("цену Avito через API не принял — уйдёт с фидом");
+      if (r.feed.length) parts.push(`остальное уйдёт с фидом ${r.next}`);
+      toast(parts.join("; ") || "Ничего не изменилось");
+      reopen(id);
+    } catch (e) { alert(e.message); btn.disabled = false; }
+  };
+  const cancel = async () => {
+    if (!confirm("Отменить правку? В Avito останется как сейчас.")) return;
+    try { await api(`/api/cards/ads/${id}/edit`, { method: "DELETE" }); toast("Правка отменена"); reopen(id); } catch (e) { alert(e.message); }
+  };
+
+  const b = a.bid;
+  const bid = h("input", { class: "cell-in", type: "number", min: b.min || 1, max: b.max || 500, step: 1, value: b.bid ?? "", style: "width:100px" });
+  const setBid = async (ev) => {
+    const v = +bid.value;
+    if (!v) return alert("Введите ставку");
+    if (!confirm(`Поставить ставку ${num(v)} ₽? Биддер дальше ведёт от неё.`)) return;
+    const btn = ev.currentTarget; btn.disabled = true;
+    try { await api(`/api/cards/ads/${id}/bid`, { method: "POST", body: { bid: v } }); toast("Ставка в Avito"); reopen(id); }
+    catch (e) { alert(e.message); btn.disabled = false; }
+  };
+  const bidNow = b.bid != null ? `${num(b.bid)} ₽` : b.mode === "auto" ? "автостратегия Avito" : "без продвижения";
+
+  const e = a.edit;
+  const fields = e ? e.fields.map((f) => ADS_FIELD[f] || f).join(", ") : "";
+  const state = !e ? "" : e.status === "pending" ? `Правка (${fields}) ждёт выкладки — уйдёт ${a.next}.`
+    : e.status === "sent" ? `Правка (${fields}) ушла в Avito — ждём, пока он обработает фид.`
+    : e.status === "done" ? `Правка (${fields}) применена ${when(e.done_at)}.${e.error ? " " + e.error : ""}`
+    : `Правка (${fields}) не прошла: ${e.error || "ошибка выгрузки"}`;
+
+  box.replaceChildren(h("div", { class: "card ads-editor" },
+    h("h3", {}, a.url ? h("a", { href: a.url, target: "_blank", rel: "noopener" }, a.title || id) : (a.title || id),
+      h("span", { class: "muted" }, `№${a.avito_id} · ${a.shop}`),
+      h("button", { class: "btn small ads-close", type: "button", onclick: () => box.replaceChildren() }, "Закрыть")),
+    locked ? h("div", { class: "card-hint" }, "Объявление выложено на сайте Avito вручную, его нет в автозагрузке — здесь меняются только цена и ставка.") : "",
+    card ? h("div", { class: "card-hint" }, `Это новая карточка №${a.card}: текст и цена правятся здесь, фото — в её блоке ниже («Перерисовать», «Догрузить фото»).`) : "",
+    state ? h("div", { class: e.status === "failed" ? "err" : "card-hint ads-state" }, state,
+      e.status === "pending" ? h("button", { class: "btn small", type: "button", onclick: cancel }, "Отменить правку") : "") : "",
+    locked ? "" : photos,
+    h("div", { class: "cards-text" },
+      h("div", {},
+        locked ? "" : cardLbl(h("span", {}, "Название", cnt), title),
+        cardLbl("Цена, ₽", price),
+        locked ? "" : cardLbl("Описание — HTML: <p>, <strong>, <ul><li>, <br>", desc)),
+      locked ? h("div", {}) : h("div", {}, h("div", { class: "muted" }, "Как будет в Avito:"), preview)),
+    h("div", { class: "form-row cards-acts" }, h("button", { class: "btn primary", type: "button", onclick: save }, "Сохранить")),
+    h("div", { class: "form-row cards-acts ads-bid" }, h("b", {}, "Ставка, ₽"), bid,
+      h("button", { class: "btn small", type: "button", onclick: setBid }, "Поставить"),
+      h("span", { class: "muted" }, `сейчас ${bidNow}`, b.rec ? ` · рекомендует Avito ${num(b.rec)} ₽` : "",
+        b.min && b.max ? ` · Avito принимает ${num(b.min)}–${num(b.max)} ₽` : ""))));
 }

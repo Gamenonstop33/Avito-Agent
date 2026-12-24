@@ -235,6 +235,7 @@ ALTER TABLE sales.orders ADD COLUMN IF NOT EXISTS pay_url text;
 -- ip-заказ: чей шлюз (alfa | platega, 25.11) и до когда живёт ссылка (у Platega ~15 мин — потом выпускаем новую)
 ALTER TABLE sales.orders ADD COLUMN IF NOT EXISTS pay_gate text NOT NULL DEFAULT 'alfa';
 ALTER TABLE sales.orders ADD COLUMN IF NOT EXISTS pay_until timestamptz;
+ALTER TABLE sales.orders ADD COLUMN IF NOT EXISTS sku text;   -- PS Plus (product='ps'): позиция ps.skus (24.12)
 ALTER TABLE sales.orders ADD COLUMN IF NOT EXISTS test boolean NOT NULL DEFAULT false;   -- ALFA_TEST_CLIENTS: склад
                                                                                         -- и CRM не трогаем
 -- заказы не висят вечно (решение 21.10): ждёт оплату сутки — cancelled; «на проверке» сутки — одно напоминание
@@ -596,7 +597,7 @@ CONSOLE_NOTE = "Подписка работает на Xbox One и Xbox Series S
 def pay_after(order) -> str:
     """Что после реквизитов: на консоль — строка о консолях, потом «пришлите скрин» / «проверится автоматически»."""
     tail = PAY_AFTER[order["method"]]
-    return tail if order["product"] == "pc" else f"{CONSOLE_NOTE}\n\n{tail}"
+    return tail if order["product"] in ("pc", "ps") else f"{CONSOLE_NOTE}\n\n{tail}"
 # У qr.nspk.ru сертификат Минцифры: Chrome, Safari и многие телефоны пишут «подключение не защищено… сайт может
 # имитировать qr.nspk.ru» (02.12, Макс: «часто ссылки на оплату не открываются»). Яндекс Браузер этому сертификату доверяет
 PAY_ASK = "Подскажите, всё ли в порядке с оплатой? Если ссылка не открывается — напишите, пришлю ещё раз 🙏"
@@ -684,7 +685,7 @@ def instruction(slot: int | None, discounted: bool = False) -> str:
     return setup + (second if slot and slot > 1 else first_short) + "\n\n" + review_ask(discounted)
 
 
-NAMES = {"console": "консоль", "pc": "ПК", "personal": "личный аккаунт"}
+NAMES = {"console": "консоль", "pc": "ПК", "personal": "личный аккаунт", "ps": "PS Plus"}
 NO_STOCK = {"personal"}   # подписку на аккаунт клиента подключает владелец сам, склад не нужен
 NO_DISCOUNT = {"personal"}   # скидка за отзыв — только доп. аккаунт и ПК, на личный аккаунт её нет
 PERSONAL_PAID = f"{PAID} Сейчас подключим подписку на Ваш аккаунт — напишем Вам здесь."
@@ -1167,6 +1168,9 @@ async def settle(db: asyncpg.Pool, order_id: int, who: str, wait_text: str | Non
     manual — VK «🔑 Выдать учётку»: выдаём и при выключенной автовыдаче, консольному клиенту сразу и инструкцию его
     места (владелец подключает сам, кнопки «📨 Отправить инструкцию» не будет — решение 20.10).
     Уже подтверждён раньше — (заказ, учётка, None): ничего не отправляем повторно."""
+    if await db.fetchval("SELECT product FROM sales.orders WHERE id=$1", order_id) == "ps":
+        from shared import ps_sale   # PS Plus: склад и учёт — в кабинете PS, выдача сразу (24.12)
+        return await ps_sale.settle(db, order_id, who, wait_text)
     mode = await auto_issue(db)
     auto, creds = manual or mode != "off", mode == "creds"
     order, stock, new = await confirm(db, order_id, who, issue=auto)

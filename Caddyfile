@@ -13,7 +13,8 @@
 	header X-Frame-Options DENY
 	header X-Content-Type-Options nosniff
 	header Referrer-Policy no-referrer
-	header Content-Security-Policy "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'"
+	# 24.12: фото объявлений с Avito в правке («Карточки») грузит браузер — с сервера Avito их не отдаёт; только картинки
+	header Content-Security-Policy "default-src 'self'; img-src 'self' data: https://avito.ru https://www.avito.ru https://*.avito.st; style-src 'self'; script-src 'self'; frame-ancestors 'none'"
 	reverse_proxy panel:8000
 	log
 }

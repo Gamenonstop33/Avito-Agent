@@ -841,9 +841,7 @@ async def expenses(start: str | None = None, end: str | None = None, u=Depends(u
         from services.panel import ps as pps
         from shared import ps as sps
         stock = await psdb.stock_months(d, a, b)
-        w = await pps.wallet_now(d)
-        ps_ = {"supplier": await pps.setting(d, "supplier", sps.DEFAULT_SUPPLIER),
-               "wallet": {"usdt": w.usdt, "rate": w.rate, "rub": sps.money(w.rub)}}
+        ps_ = {"supplier": await pps.setting(d, "supplier", sps.DEFAULT_SUPPLIER), "rate": await pps.rate_now(d)}
     return {"rows": [dict(r) for r in rows], "avito": [dict(r) | {"kind": KINDS.get(r["kind"], r["kind"])} for r in avito],
             "ps": ps_, "stock": [dict(r) for r in stock], "prices": [dict(r) for r in prices],
             "personal_prices": [dict(r) for r in personal], "games": [dict(r) for r in game],

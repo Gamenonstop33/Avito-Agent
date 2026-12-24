@@ -1,8 +1,8 @@
-// PlayStation (23.12): склад учёток PS, заказы и выдача, кошелёк USDT, прайс и тексты. API — /api/ps.
+// PlayStation (23.12): склад учёток PS, заказы и выдача, прайс и тексты. API — /api/ps.
 // 24.12 (Леонид): «должно быть все то же самое… плитки на даше, как все выглядит; отличие в выдаче может быть, структуре
 // учеток; почта там не нужна». Дашборд, реклама, аналитик, замены, карточки и расходы PS — экраны Xbox на данных PS
 // (app.js, PLAT); здесь — свои у PS «Учётки» (склад, заказы и выдача, прайс и тексты), «Выдача» и блоки «Расходов»:
-// прайс поставщика в USDT и кошелёк.
+// прайс поставщика в USDT и курс USDT (24.12: кошелёк и пополнения не нужны — Леонид).
 "use strict";
 
 const PS = loadPref("panel-ps", { sub: "stock" });
@@ -55,9 +55,7 @@ function psTiles(d) {
     psTile("Свободно PS4", "мест на действующих учётках", num(free("ps4")), detail("ps4"), free("ps4") ? "" : "bad"),
     psTile("Свободно PS5", "мест на действующих учётках", num(free("ps5")), detail("ps5"), free("ps5") ? "" : "bad"),
     psTile("Ждут выдачи", "оплачены, место не выдано", num(d.queue.length), "", d.queue.length ? "bad" : "good"),
-    psTile("Кошелёк USDT", "остаток и средний курс остатка", psUsdt(d.wallet.usdt),
-      d.wallet.rate ? `курс ${Number(d.wallet.rate).toLocaleString("ru-RU", { maximumFractionDigits: 4 })} ₽` : "пополнений ещё не было",
-      d.wallet.usdt < 0 ? "bad" : ""),
+    psTile("Курс USDT", "закупка в рублях = прайс в USDT × курс", `${psRateText(d.rate)} ₽`, "меняется в «Расходах» PS", ""),
     psTile("Продлить", "у клиента срок дольше, чем подписка на учётке", num(d.renew.length),
       d.renew.slice(0, 3).map((r) => `№${r.account_id}: PS Plus ${r.plus} дн${r.ea ? `, EA ${r.ea} дн` : ""}`).join(" · "), d.renew.length ? "bad" : "good")));
 }
@@ -95,7 +93,7 @@ function psStock(d, reload) {
       toast(`Разобрано: ${r.codes.length} ${plural(r.codes.length, "код", "кода", "кодов")}${r.totp ? ", ключ 2FA" : ""} — проверьте и добавьте`);
     } catch (e) { alert(e.message); }
   } }, "Разобрать");
-  const form = psForm("Новая учётка", "Вставьте сообщение поставщика и нажмите «Разобрать» — поля заполнятся сами. Клиенту уйдут только логин, пароль PSN и один резервный код; пароль почты, дата рождения и 2FA остаются в кабинете. Суммы в USDT подставляются из прайса поставщика (можно поправить) и пересчитываются в рубли по среднему курсу кошелька или по курсу, который укажете.",
+  const form = psForm("Новая учётка", "Вставьте сообщение поставщика и нажмите «Разобрать» — поля заполнятся сами. Клиенту уйдут только логин, пароль PSN и один резервный код; пароль почты, дата рождения и 2FA остаются в кабинете. Суммы в USDT подставляются из прайса поставщика (можно поправить) и пересчитываются в рубли по курсу USDT из «Расходов» или по курсу, который укажете.",
     [[h("label", { class: "grow" }, "Сообщение поставщика", raw), parseBtn],
      [psIn("Логин (почта)", { name: "login", required: true }, "grow"), psIn("Пароль PSN", { name: "password" }), psIn("Поставщик", { name: "supplier", list: "ps-sup" })],
      [psIn("Пароль от почты", { name: "mail_password" }), psIn("Дата рождения", { name: "birthday", placeholder: "как у поставщика" }),
@@ -108,7 +106,7 @@ function psStock(d, reload) {
      [psIn("PS Plus, USDT", { name: "plus_usdt", inputmode: "decimal" }),
       psIn("EA Play, USDT", { name: "ea_usdt", inputmode: "decimal" }),
       psIn("Сама учётка, USDT", { name: "account_usdt", inputmode: "decimal" }),
-      psIn("Курс, ₽ (если не по кошельку)", { name: "rate", inputmode: "decimal", placeholder: d.wallet.rate ? Number(d.wallet.rate).toFixed(4) : "" })],
+      psIn("Курс, ₽ (если не из «Расходов»)", { name: "rate", inputmode: "decimal", placeholder: psRateText(d.rate) })],
      [h("label", { class: "grow" }, "Резервные коды (через пробел или с новой строки)", h("textarea", { name: "codes", rows: 3, class: "cell-in wide" }))]],
     async (v, f) => {
       const usd = (x) => ({ usdt: psNum(x) });
@@ -181,7 +179,7 @@ function psPurchaseDialog(a, d, reload) {
   const f = psForm(`Закупка для учётки №${a.id}`, `Продление PS Plus или EA Play (с конца текущего периода), повышение тарифа (с сегодня до конца текущего PS Plus; сумма апгрейда${fee != null ? ` + ${String(fee).replace(".", ",")} USDT` : ""} поставщику — по факту), комиссия или прочее. Серая подсказка в поле USDT — цена за 12 мес по прайсу поставщика.`,
     [[h("label", {}, "Что", h("select", { name: "kind" }, [["plus", "Продление PS Plus"], ["ea", "EA Play"], ["upgrade", "Повышение тарифа"], ["fee", "Комиссия"], ["other", "Прочее"]].map(([v, l]) => h("option", { value: v }, l)))),
       h("label", {}, "Тариф", h("select", { name: "tariff" }, ["deluxe", "extra"].map((t) => h("option", { value: t, selected: t === a.tariff }, PS_TARIFF[t]))))],
-     [psIn("USDT", { name: "usdt", inputmode: "decimal" }), psIn("или рубли", { name: "rub", inputmode: "decimal" }), psIn("Курс, ₽", { name: "rate", inputmode: "decimal", placeholder: d.wallet.rate ? Number(d.wallet.rate).toFixed(4) : "" })],
+     [psIn("USDT", { name: "usdt", inputmode: "decimal" }), psIn("или рубли", { name: "rub", inputmode: "decimal" }), psIn("Курс, ₽", { name: "rate", inputmode: "decimal", placeholder: psRateText(d.rate) })],
      [psIn("Начало (необязательно)", { name: "starts_on", type: "date" }), psIn("Конец (необязательно)", { name: "ends_on", type: "date" }), psIn("Пометка", { name: "note" }, "grow")]],
     async (v) => {
       await api(`/api/ps/accounts/${a.id}/purchases`, { method: "POST", body: { kind: v.kind, tariff: ["plus", "upgrade"].includes(v.kind) ? v.tariff : null,
@@ -277,24 +275,22 @@ function psTexts(r, title) {
   document.body.append(dlg); dlg.showModal();
 }
 
-// ---------- USDT ----------
-function psWallet(d, reload) {
-  const form = psForm("Пополнение USDT", "Сколько рублей списали и сколько USDT пришло (уже за вычетом комиссии обменника). Курс партии = рубли / USDT, комиссию второй раз не прибавляем.",
-    [[psIn("Списали, ₽", { name: "rub", inputmode: "decimal", required: true }), psIn("Пришло, USDT", { name: "usdt", inputmode: "decimal", required: true }),
-      psIn("Где", { name: "source", placeholder: "WhiteBird" }), psIn("Пометка", { name: "note" }, "grow")]],
-    async (v, f) => {
-      const r = await api("/api/ps/topups", { method: "POST", body: { rub: psNum(v.rub), usdt: psNum(v.usdt), source: v.source || null, note: v.note || null } });
-      f.reset(); toast(`Курс партии ${Number(r.rate).toFixed(4)} ₽`); reload();
-    }, "Внести");
-  const list = card("Пополнения", h("div", { class: "empty" }, "Загрузка…"));
-  api("/api/ps/topups").then((t) => list.replaceChildren(h("h3", {}, "Пополнения"), t.rows.length ? flatTable({ id: "ps-top", items: t.rows,
-    columns: [["Когда", (x) => Date.parse(x.at)], ["Рубли", (x) => +x.rub], ["USDT", (x) => +x.usdt], ["Курс", (x) => +x.rate], ["Где", (x) => x.source || ""]].map(([label, val], i) => ({ label, val, cls: i && i < 4 ? "r" : "" })),
-    row: (x) => h("tr", {}, h("td", {}, full(x.at)), h("td", { class: "r" }, rub(+x.rub, 2)), h("td", { class: "r" }, psUsdt(x.usdt)),
-      h("td", { class: "r" }, Number(x.rate).toFixed(4)), h("td", {}, x.source || "", x.note ? h("div", { class: "muted small" }, x.note) : "")) })
-    : h("div", { class: "empty" }, "Пополнений ещё не было."))).catch((e) => list.replaceChildren(h("div", { class: "empty" }, e.message)));
-  return h("div", { class: "grid2" }, h("div", { class: "stack" }, form,
-    card("Кошелёк", h("div", {}, `Остаток: ${psUsdt(d.wallet.usdt)}`), h("div", {}, `Во что обошёлся остаток: ${rub(+d.wallet.rub)}`),
-      h("div", { class: "muted small" }, "Закупки списываются по среднему курсу остатка; курс фиксируется в каждой закупке. Остаток в минусе — закупки внесены раньше пополнений."))), list);
+// ---------- курс USDT (24.12: вместо кошелька — одно число) ----------
+const psRateText = (r) => Number(r).toLocaleString("ru-RU", { maximumFractionDigits: 2 });
+
+function psRate(rate, reload) {
+  const inp = h("input", { class: "cell-in", inputmode: "decimal", value: String(Number(rate).toFixed(2)).replace(".", ",") });
+  const err = h("div", { class: "err", hidden: true });
+  const save = h("button", { class: "btn primary", onclick: async () => {
+    err.hidden = true;
+    const v = psNum(inp.value);
+    if (!v) { err.textContent = "Введите курс: сколько рублей за 1 USDT"; err.hidden = false; return; }
+    try { await api("/api/ps/settings/rate", { method: "PUT", body: { value: v } }); toast(`Курс USDT: ${psRateText(v)} ₽`); reload(); }
+    catch (e) { err.textContent = e.message; err.hidden = false; }
+  } }, "Сохранить курс");
+  return card("Курс USDT",
+    h("div", { class: "card-hint" }, "Сколько рублей стоит 1 USDT вместе с комиссией обменника (по ТЗ: 84,40 / 0,985 ≈ 85,69). Закупка в рублях = прайс поставщика в USDT × курс. Уже внесённые закупки не пересчитываются."),
+    h("div", { class: "form-row" }, h("label", {}, "₽ за 1 USDT", inp), save), err);
 }
 
 // ---------- прайс и тексты ----------
@@ -327,7 +323,7 @@ function psPrices(d, reload) {
   return h("div", {}, prices, h("div", { class: "grid2" }, ...tpls));
 }
 
-// ---------- «Расходы» PS: прайс поставщика (USDT) и кошелёк ----------
+// ---------- «Расходы» PS: прайс поставщика (USDT) ----------
 const PS_SUP_ITEMS = [["essential", "PS Plus Essential"], ["extra", "PS Plus Extra"], ["deluxe", "PS Plus Deluxe"], ["ea", "EA Play"]];
 const PS_SUP_TERMS = ["1", "3", "12"];
 
@@ -354,7 +350,7 @@ function psSupplierEditor(sup, reload) {
     catch (e) { err.textContent = e.message; err.hidden = false; }
   } }, "Сохранить прайс");
   return card("Сколько стоит купить (прайс поставщика, USDT)",
-    h("div", { class: "card-hint" }, "Подсказки в форме закупки и расчёт «Нужно на продление» в «Заменах». В расходы идёт то, что внесли закупкой по факту, по курсу кошелька."),
+    h("div", { class: "card-hint" }, "Подсказки в форме закупки и расчёт «Нужно на продление» в «Заменах». В расходы идёт то, что внесли закупкой по факту, в рублях по курсу USDT."),
     h("div", { class: "form-row" }, psIn("Учётка под подписку, USDT", { inputmode: "decimal", value: v.account ?? "", oninput: (e) => { v.account = psNum(e.target.value); } }), ...fees),
     table, err, h("div", { class: "form-row" }, save));
 }

@@ -17,9 +17,9 @@ function costsView() {
     const [a, b] = rangeDates(COSTS.range);
     let d;
     try { d = await api(`/api/expenses?start=${a}&end=${b}`); } catch (e) { body.replaceChildren(h("div", { class: "empty" }, e.message)); return; }
-    if (d.ps) {   // PlayStation: те же блоки; игр и личных у PS нет, прайс — поставщика в USDT, ниже кошелёк USDT
+    if (d.ps) {   // PlayStation: те же блоки; игр и личных у PS нет, прайс — поставщика в USDT и курс USDT
       body.replaceChildren(h("div", { class: "grid2" }, h("div", { class: "stack" }, stockTable(d), expenseForm(d, load), ownList(d, load)),
-        h("div", { class: "stack" }, avitoTable(d), psSupplierEditor(d.ps.supplier, load))), psWallet({ wallet: d.ps.wallet }, load));
+        h("div", { class: "stack" }, avitoTable(d), psRate(d.ps.rate, load), psSupplierEditor(d.ps.supplier, load))));
       return;
     }
     body.replaceChildren(h("div", { class: "grid2" }, h("div", { class: "stack" }, stockTable(d), gamesTable(d), expenseForm(d, load), ownList(d, load)),
@@ -101,7 +101,7 @@ function stockTable(d) {
   const total = { label: "Всего", n: sum(d.stock, "n"), amount: sum(d.stock, "amount"), unpriced: sum(d.stock, "unpriced") };
   const ps = !!d.ps;
   return card(`Закупка ${ps ? "PS" : "учёток"}: ${rub(total.amount)} за ${num(total.n)} шт`, h("div", { class: "card-hint" }, ps
-    ? "считается сама: каждая закупка из «Учёток» (учётка, PS Plus, EA Play, повышение тарифа) — в день оплаты, рубли по курсу кошелька USDT; затраты замен — в день замены. Нажмите месяц ▸ — по видам"
+    ? "считается сама: каждая закупка из «Учёток» (учётка, PS Plus, EA Play, повышение тарифа) — в день оплаты, рубли — сумма в USDT × курс USDT; затраты замен — в день замены. Нажмите месяц ▸ — по видам"
     : "считается сама: каждая учётка из таблицы — в день активации по закупочной цене своего срока плюс 1,5% комиссии за конвертацию в USDT. Нажмите месяц ▸ — разбивка по срокам"), rows.length ? treeTable({ id: "costs-stock", rows,
     columns: [{ label: ps ? "Месяц ▸ что купили" : "Месяц ▸ срок учётки" }, { label: ps ? "Закупок" : "Учёток", cell: (n) => num(n.n), val: (n) => +n.n }, { label: "Сумма", cell: (n) => rub(n.amount), cls: "r b", val: (n) => n.amount },
       ...(ps ? [] : [{ label: "Без цены", cell: (n) => n.unpriced ? `${n.unpriced} шт.` : "", cls: "r muted", val: (n) => +n.unpriced || 0 }])], total })

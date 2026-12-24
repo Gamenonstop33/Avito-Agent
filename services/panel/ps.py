@@ -1,6 +1,7 @@
 """Кабинет «PlayStation» (23.12, Леонид: «подготовь пока доп кабинет для пс, таблицу в бд, правила и прочее»): прайс,
 кошелёк USDT, учётки PS с местами, резервными кодами и периодами подписок, закупки, заказы, выдача и замены, итоги.
-Правила учёта — shared/ps.py. Бот PS пока не продаёт: заказ и выдача — отсюда, кнопками."""
+Правила учёта — shared/ps.py. С 24.12 продаёт и бот (заказ, оплата, выдача — shared/ps_sale.py); отсюда — ручные
+заказы, выдача и замены кнопками."""
 import json
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -10,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from services.panel.analytics import SHOPS
 from services.panel.deps import db, user
-from shared import ps, replace
+from shared import ps, ps_sale, replace
 
 router = APIRouter(prefix="/api/ps")
 MSK = timezone(timedelta(hours=3))
@@ -40,7 +41,13 @@ async def log(con, who: str, what: str, ref, detail: dict | None = None) -> None
                       json.dumps(detail or {}, ensure_ascii=False, default=str))
 
 
-async def wallet_now(d) -> ps.Wallet:
+async def rate_now(d) -> Decimal:
+    """Курс USDT из «Расходов» PS (настройка rate); не задан — ps.DEFAULT_RATE."""
+    v = await setting(d, "rate", None)
+    return Decimal(str(v)) if v else ps.DEFAULT_RATE
+
+
+async def wallet_now(d) -> ps.Wallet:   # старый кошелёк (до 24.12): пополнения больше не вносят, курс — rate_now
     ev = [(r["at"], "topup", r["usdt"], r["rub"]) for r in await d.fetch("SELECT at, usdt, rub FROM ps.topups")]
     ev += [(r["paid_at"], "spend", r["usdt"], None)
            for r in await d.fetch("SELECT paid_at, usdt FROM ps.purchases WHERE usdt IS NOT NULL")]
@@ -56,17 +63,8 @@ async def current_prices(d) -> list[dict]:
 
 
 async def places_for(con) -> list[ps.Place]:
-    """Места действующих учёток с периодами подписок и числом продаж — для подбора."""
-    cyc = {}
-    for c in await con.fetch("SELECT c.* FROM ps.cycles c JOIN ps.accounts a ON a.id = c.account_id WHERE a.status='active'"):
-        cyc.setdefault(c["account_id"], []).append(dict(c))
-    rows = await con.fetch(
-        "SELECT p.*, a.created_at, "
-        "  EXISTS (SELECT 1 FROM ps.issues i WHERE i.account_id = p.account_id AND i.n = p.n AND i.ended_at IS NULL) AS busy, "
-        "  (SELECT count(*) FROM ps.issues i WHERE i.account_id = p.account_id AND i.kind = 'first') AS sold "
-        "FROM ps.places p JOIN ps.accounts a ON a.id = p.account_id WHERE a.status = 'active' ORDER BY p.account_id, p.n")
-    return [ps.Place(r["account_id"], r["n"], r["console"], r["kind"], r["created_at"], r["busy"],
-                     cyc.get(r["account_id"], []), r["sold"]) for r in rows]
+    """Места действующих учёток с периодами подписок и числом продаж — для подбора (shared/ps_sale.py, общее с ботом)."""
+    return await ps_sale.places(con)
 
 
 # ---------- обзор ----------
@@ -74,7 +72,7 @@ async def places_for(con) -> list[ps.Place]:
 @router.get("")
 async def overview(u=Depends(user), d=Depends(db)):
     t = today()
-    w = await wallet_now(d)
+    rate = await rate_now(d)
     prices = await current_prices(d)
     accounts = [dict(r) for r in await d.fetch(
         "SELECT a.id, a.region, a.supplier, a.login, a.status, a.created_at, a.note, a.totp IS NOT NULL AS has_2fa, "
@@ -132,7 +130,7 @@ async def overview(u=Depends(user), d=Depends(db)):
                     free[k] = free.get(k, 0) + 1
     return {
         "today": t, "shops": [s for s, *_ in SHOPS], "prices": prices,
-        "wallet": {"usdt": w.usdt, "rate": w.rate, "rub": ps.money(w.rub)},
+        "rate": rate,
         "accounts": accounts, "orders": orders, "renew": renew, "free": free,
         "queue": [o for o in orders if o["status"] == "paid"],
         "settings": {"places": await setting(d, "places", ps.DEFAULT_PLACES),
@@ -187,7 +185,7 @@ async def set_show(code: str, body: ShowIn, u=Depends(user), d=Depends(db)):
     return {"ok": True}
 
 
-# ---------- кошелёк USDT ----------
+# ---------- пополнения USDT (до 24.12; в кабинете больше не вносят — курс одной настройкой rate) ----------
 
 class TopupIn(BaseModel):
     rub: float = Field(gt=0)
@@ -218,7 +216,7 @@ async def topups(u=Depends(user), d=Depends(db)):
 
 class Cost(BaseModel):
     usdt: float | None = Field(default=None, ge=0)
-    rub: float | None = Field(default=None, ge=0)     # если платили не из кошелька
+    rub: float | None = Field(default=None, ge=0)     # если платили рублями, не в USDT
 
 
 class AccountIn(BaseModel):
@@ -236,7 +234,7 @@ class AccountIn(BaseModel):
     plus: Cost = Cost()
     ea_cost: Cost = Cost()
     account: Cost = Cost()                             # сама учётка под подписку (по прайсу 0,5 USDT)
-    rate: float | None = Field(default=None, gt=0)    # курс вручную; нет — по кошельку
+    rate: float | None = Field(default=None, gt=0)    # курс вручную; нет — курс USDT из «Расходов» PS
     codes: list[str] = []
     places: list[dict] | None = None
     note: str | None = None
@@ -263,7 +261,7 @@ async def add_purchase(con, account_id: int, kind: str, cost: Cost, rate, who: s
     if cost.usdt is None and cost.rub is None:
         return None
     if cost.usdt is not None and rate is None:
-        raise HTTPException(409, "Курс USDT неизвестен: внесите пополнение кошелька или укажите курс вручную")
+        raise HTTPException(409, "Курс USDT неизвестен: задайте его в «Расходах» PS или укажите вручную")
     rub = ps.money(cost.rub) if cost.rub is not None else ps.money(Decimal(str(cost.usdt)) * Decimal(str(rate)))
     return await con.fetchval(
         "INSERT INTO ps.purchases (account_id, cycle_id, kind, usdt, rate, rub, paid_at, note, created_by) "
@@ -284,9 +282,9 @@ async def add_account(body: AccountIn, u=Depends(user), d=Depends(db)):
         secret_2fa = ps.clean_totp(body.totp)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    rate = body.rate or (await wallet_now(d)).rate
+    rate = body.rate or await rate_now(d)
     async with d.acquire() as con, con.transaction():
-        await con.execute("SELECT pg_advisory_xact_lock(hashtext('ps.stock'))")
+        await con.execute(ps_sale.LOCK)
         if await con.fetchval("SELECT 1 FROM ps.accounts WHERE lower(login)=lower($1)", body.login.strip()):
             raise HTTPException(409, "Такая учётка уже есть")
         aid = await con.fetchval(
@@ -351,7 +349,7 @@ async def add_account_purchase(aid: int, body: PurchaseIn, u=Depends(user), d=De
     Повышение: новый период с новым тарифом с сегодняшнего дня до конца исходного PS Plus."""
     if body.kind not in KIND_NAME or body.kind == "account":
         raise HTTPException(400, "вид закупки: plus, ea, upgrade, fee, other")
-    rate = body.rate or (await wallet_now(d)).rate
+    rate = body.rate or await rate_now(d)
     async with d.acquire() as con, con.transaction():
         if not await con.fetchval("SELECT 1 FROM ps.accounts WHERE id=$1", aid):
             raise HTTPException(404, "нет такой учётки")
@@ -510,34 +508,14 @@ class IssueIn(BaseModel):
 
 async def _issue(con, o, body: IssueIn, kind: str, who: str, until: date | None = None,
                  exclude: int | None = None) -> tuple[dict, list[str], dict]:
-    s = await con.fetchrow("SELECT * FROM ps.skus WHERE sku=$1", o["sku"])
-    t = today()
-    until = until or ps.add_months(t, o["months"])
-    places = await places_for(con)
-    if body.account_id:
-        cand = [p for p in places if p.account_id == body.account_id and (body.n is None or p.n == body.n)]
-        if not cand:
-            raise HTTPException(404, "нет такого места на действующей учётке")
-    else:
-        cand = [p for p in places if p.account_id != exclude]
-    pick, df = ps.pick_place(cand, s["console"], s["tariff"], s["ea"], until, t)
-    if not pick:
-        raise HTTPException(409, f"Нет свободного места {s['console'].upper()} с действующей подпиской "
-                                 f"{ps.TARIFF_NAME[s['tariff']]}{' + EA Play' if s['ea'] else ''}. Добавьте учётку.")
-    code = await con.fetchrow("SELECT id, code FROM ps.codes WHERE account_id=$1 AND used_at IS NULL ORDER BY id LIMIT 1 "
-                              "FOR UPDATE SKIP LOCKED", pick.account_id)
-    if not code:
-        raise HTTPException(409, f"На учётке №{pick.account_id} кончились резервные коды — добавьте коды")
-    iid = await con.fetchval("INSERT INTO ps.issues (order_id, account_id, n, kind, until, extra_cost, created_by) "
-                             "VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id", o["id"], pick.account_id, pick.n, kind, until,
-                             ps.money(body.extra_cost), who)
-    await con.execute("UPDATE ps.codes SET used_at=now(), issue_id=$2 WHERE id=$1", code["id"], iid)
-    a = await con.fetchrow("SELECT login, password FROM ps.accounts WHERE id=$1", pick.account_id)
-    tpl = {r["code"]: r["text"] for r in await con.fetch("SELECT code, text FROM ps.templates")}
-    texts = ps.issue_text(tpl, s["console"], title=ps.title(s["console"], s["tariff"], s["ea"], s["months"]),
-                          until=until.strftime("%d.%m.%Y"), login=a["login"], password=a["password"] or "—",
-                          code=code["code"])
-    return {"account_id": pick.account_id, "n": pick.n, "kind": pick.kind, "until": until, "issue_id": iid}, texts, df
+    """Подбор места и тексты — shared/ps_sale.issue_place (тот же код выдаёт бот после оплаты)."""
+    try:
+        place, texts, df = await ps_sale.issue_place(con, o, kind, who, until, body.account_id, body.n, exclude,
+                                                     body.extra_cost)
+    except ps_sale.NoPlace as e:
+        raise HTTPException(e.status, e.text)
+    place.pop("login", None)
+    return place, texts, df
 
 
 async def _send(con, o, texts: list[str]) -> bool:
@@ -556,7 +534,7 @@ async def _send(con, o, texts: list[str]) -> bool:
 @router.post("/orders/{oid}/issue")
 async def issue(oid: int, body: IssueIn, u=Depends(user), d=Depends(db)):
     async with d.acquire() as con, con.transaction():
-        await con.execute("SELECT pg_advisory_xact_lock(hashtext('ps.stock'))")   # место не выдаётся дважды
+        await con.execute(ps_sale.LOCK)   # место не выдаётся дважды
         o = await con.fetchrow("SELECT * FROM ps.orders WHERE id=$1 FOR UPDATE", oid)
         if not o:
             raise HTTPException(404, "нет такого заказа")
@@ -574,7 +552,7 @@ async def replace_place(oid: int, body: IssueIn, u=Depends(user), d=Depends(db))
     """Замена: прежнее место освобождается, клиенту — другая учётка на тот же срок «до»; затраты замены — в extra_cost
     (бесплатная замена увеличивает затраты исходного заказа без новой выручки)."""
     async with d.acquire() as con, con.transaction():
-        await con.execute("SELECT pg_advisory_xact_lock(hashtext('ps.stock'))")
+        await con.execute(ps_sale.LOCK)
         o = await con.fetchrow("SELECT * FROM ps.orders WHERE id=$1 FOR UPDATE", oid)
         if not o or o["status"] not in ("issued", "part_refunded"):
             raise HTTPException(409, "Замена — только по выданному заказу")
@@ -646,13 +624,15 @@ async def set_template(code: str, body: TemplateIn, u=Depends(user), d=Depends(d
 
 
 class SettingIn(BaseModel):
-    value: list | dict
+    value: list | dict | float
 
 
 @router.put("/settings/{key}")
 async def set_setting(key: str, body: SettingIn, u=Depends(user), d=Depends(db)):
-    if key not in ("places", "supplier"):
+    if key not in ("places", "supplier", "rate"):
         raise HTTPException(404, "нет такой настройки")
+    if (key == "rate") != isinstance(body.value, (int, float)) or key == "rate" and not 1 <= body.value <= 1000:
+        raise HTTPException(400, "курс USDT — число, рублей за 1 USDT")
     if key == "places" and (not isinstance(body.value, list) or not body.value or any(
             p.get("console") not in ps.CONSOLES or p.get("kind") not in ("primary", "extra") for p in body.value)):
         raise HTTPException(400, "места: [{console: ps4|ps5, kind: primary|extra}]")

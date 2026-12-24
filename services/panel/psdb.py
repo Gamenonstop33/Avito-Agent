@@ -262,8 +262,7 @@ async def places(d) -> list[dict]:
                            list({r["account_id"] for r in rows})):
         cycles.setdefault(c["account_id"], []).append(dict(c))
     sup = await pps.setting(d, "supplier", ps.DEFAULT_SUPPLIER)
-    w = await pps.wallet_now(d)
-    return place_rows(rows, cycles, sup, w.rate, today)
+    return place_rows(rows, cycles, sup, await pps.rate_now(d), today)
 
 
 async def debt_now(d) -> dict:
@@ -350,7 +349,7 @@ Xbox у них считается отдельно — о нём не отвеч
 {tables}
 
 Выручку, расходы и ПРИБЫЛЬ за любой период бери только из ai.days (sum по дням): там всё вычтено, как на дашборде.
-Закупка (stock) — каждая оплата поставщику в USDT в день оплаты по курсу кошелька (учётка, PS Plus, EA Play, повышение
+Закупка (stock) — каждая оплата поставщику в USDT в день оплаты по курсу USDT из «Расходов» PS (учётка, PS Plus, EA Play, повышение
 тарифа); налог 6% и эквайринг 0,7% — с оплат на ИП. Объявления PS — те, в названии которых PlayStation, PS4, PS5 или
 PS Plus; их реклама — расход этих объявлений. Биддер объявления PS не ведёт. Пусто — значит продаж или закупок PS
 за эти дни не было, так и скажи. Даты — по Москве.

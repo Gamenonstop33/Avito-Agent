@@ -15,7 +15,7 @@ import asyncpg
 import httpx
 
 from services.avito_gateway.logic import DELETED_TEXT
-from services.dialog import brain, gamepass, kb_rules, night
+from services.dialog import brain, gamepass, kb_rules, night, ps_bot, ps_games
 from services.dialog import lessons as lesson_rules
 from shared import alerts, alfa, catalog, chatshot, crm, platega, sales
 from shared.config import NS, RULES_FROM, STORE, env
@@ -248,6 +248,11 @@ class Dialog:
         history = await self.history(chat_id)
         if not client and not (resumed and history and (history[-1][0] == "client" or assist)):
             return  # нечего отвечать
+        said_ps = (" / ".join(self.text_of(e) for e in client) if client else
+                   next((t for who, t in reversed(history) if who == "client"), ""))
+        if await ps_bot.route(self.db, chat_id, chat, title, said_ps):   # PS Plus — свой бот (24.12), Xbox-логика ниже не нужна
+            await ps_bot.handle(self, chat_id, account_id, client, history, title, client_id, now, REPLY_DELAY)
+            return
         ack_sell = ack_quiet = False
         order_guess = None   # похоже, клиент выбрал срок — подсказка и переспрос нейросети, не заказ кодом
         late = bool(client) and await self.late_reply(chat_id, client)
@@ -2231,7 +2236,7 @@ class Dialog:
 
 async def main() -> None:
     db = await connect(catalog.SCHEMA + gamepass.SCHEMA + SCHEMA + alerts.SCHEMA + crm.SCHEMA + sales.SCHEMA +
-                       lesson_rules.SCHEMA + kb_rules.SCHEMA, max_size=12)   # параллельные чаты + блокировка «одной копии»
+                       lesson_rules.SCHEMA + kb_rules.SCHEMA + ps_games.SCHEMA, max_size=12)   # параллельные чаты + блокировка «одной копии»
     await alerts.sync_subscribers(db)
     await single_instance(db, "dialog")
     if not await gamepass.stats(db):   # первый запуск: не ждём ночного обновления каталога игр
@@ -2250,8 +2255,8 @@ async def main() -> None:
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
     except (NotImplementedError, RuntimeError):   # Windows (локальный запуск)
         pass
-    last_watch = last_pay = last_kb = 0.0
-    kb_llm, kb_task = LLM(), None   # правка базы по правилам — долгие запросы, отдельно от ответов клиентам
+    last_watch = last_pay = last_kb = last_ps = 0.0
+    kb_llm, kb_task, ps_task = LLM(), None, None   # правка базы по правилам — долгие запросы, отдельно от ответов клиентам
     try:
         while not stop.is_set():
             try:
@@ -2260,6 +2265,10 @@ async def main() -> None:
                 # правила с другого сервера (RULES_FROM) — база приходит оттуда уже поправленной
                 if not NS and not RULES_FROM and (kb_task is None or kb_task.done()) and                         (t := asyncio.get_running_loop().time()) - last_kb >= kb_rules.EVERY:
                     last_kb, kb_task = t, asyncio.create_task(kb_rules.sync(db, kb_llm))
+                # каталог игр PS Plus (Sony) — общий на оба магазина: обновляет основная копия, раз в сутки
+                if not NS and (ps_task is None or ps_task.done()) and \
+                        (t := asyncio.get_running_loop().time()) - last_ps >= 3600:
+                    last_ps, ps_task = t, asyncio.create_task(ps_games.refresh_if_old(db))
                 if (d.alfa or d.platega) and (t := asyncio.get_running_loop().time()) - last_pay >= 5:
                     last_pay = t
                     await d.pay_watch()

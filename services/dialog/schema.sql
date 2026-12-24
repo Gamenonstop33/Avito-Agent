@@ -75,3 +75,5 @@ CREATE TABLE IF NOT EXISTS dialog.digests (
     day     date PRIMARY KEY,
     sent_at timestamptz NOT NULL DEFAULT now()
 );
+-- чат ведёт бот PS Plus (24.12): клиент заговорил про PlayStation; заговорит про Xbox — снова NULL
+ALTER TABLE dialog.chats ADD COLUMN IF NOT EXISTS ps_at timestamptz;
