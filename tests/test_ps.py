@@ -282,6 +282,8 @@ def test_panel_flow_real_db(monkeypatch):
         ok(c.post(f"/api/ps/accounts/{acc['id']}/purchases", json={"kind": "ea", "usdt": 20.5}))
         cyc = c.get("/api/ps").json()["accounts"][0]["cycles"]
         assert [x["component"] for x in cyc].count("ea") == 2
-        ok(c.put("/api/ps/settings/places", json={"value": [{"console": "ps4", "kind": "primary"}, {"console": "ps5", "kind": "primary"}]}))
-        ok(c.post("/api/ps/accounts", json={"login": "a2@ps.test", "tariff": "extra", "plus": {"rub": 4541.32}}))
-        assert len(c.get("/api/ps").json()["accounts"][0]["places"]) == 2
+        # места на новой учётке всегда 2 PS4 + 2 PS5 (Леонид 24.12): настройки и поля в запросе нет
+        assert c.put("/api/ps/settings/places", json={"value": [{"console": "ps4", "kind": "primary"}]}).status_code == 404
+        ok(c.post("/api/ps/accounts", json={"login": "a2@ps.test", "tariff": "extra", "plus": {"rub": 4541.32},
+                                            "places": [{"console": "ps5", "kind": "primary"}]}))
+        assert [p["console"] for p in c.get("/api/ps").json()["accounts"][0]["places"]] == ["ps4", "ps4", "ps5", "ps5"]

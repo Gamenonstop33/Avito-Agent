@@ -133,8 +133,7 @@ async def overview(u=Depends(user), d=Depends(db)):
         "rate": rate,
         "accounts": accounts, "orders": orders, "renew": renew, "free": free,
         "queue": [o for o in orders if o["status"] == "paid"],
-        "settings": {"places": await setting(d, "places", ps.DEFAULT_PLACES),
-                     "supplier": await setting(d, "supplier", ps.DEFAULT_SUPPLIER)},
+        "settings": {"supplier": await setting(d, "supplier", ps.DEFAULT_SUPPLIER)},
         "templates": {r["code"]: r["text"] for r in await d.fetch("SELECT code, text FROM ps.templates")},
         "kinds": KIND_NAME,
     }
@@ -236,7 +235,6 @@ class AccountIn(BaseModel):
     account: Cost = Cost()                             # сама учётка под подписку (по прайсу 0,5 USDT)
     rate: float | None = Field(default=None, gt=0)    # курс вручную; нет — курс USDT из «Расходов» PS
     codes: list[str] = []
-    places: list[dict] | None = None
     note: str | None = None
 
 
@@ -273,10 +271,7 @@ async def add_purchase(con, account_id: int, kind: str, cost: Cost, rate, who: s
 async def add_account(body: AccountIn, u=Depends(user), d=Depends(db)):
     if body.tariff not in ps.TARIFFS:
         raise HTTPException(400, "тариф: extra, deluxe или essential")
-    layout = body.places or await setting(d, "places", ps.DEFAULT_PLACES)
-    if not layout or any(p.get("console") not in ps.CONSOLES or p.get("kind", "primary") not in ("primary", "extra")
-                         for p in layout):
-        raise HTTPException(400, "места: [{console: ps4|ps5, kind: primary|extra}]")
+    layout = ps.DEFAULT_PLACES                          # всегда 2 PS4 + 2 PS5 (Леонид 24.12)
     start = body.starts_on or today()
     try:
         secret_2fa = ps.clean_totp(body.totp)
@@ -629,13 +624,10 @@ class SettingIn(BaseModel):
 
 @router.put("/settings/{key}")
 async def set_setting(key: str, body: SettingIn, u=Depends(user), d=Depends(db)):
-    if key not in ("places", "supplier", "rate"):
+    if key not in ("supplier", "rate"):
         raise HTTPException(404, "нет такой настройки")
     if (key == "rate") != isinstance(body.value, (int, float)) or key == "rate" and not 1 <= body.value <= 1000:
         raise HTTPException(400, "курс USDT — число, рублей за 1 USDT")
-    if key == "places" and (not isinstance(body.value, list) or not body.value or any(
-            p.get("console") not in ps.CONSOLES or p.get("kind") not in ("primary", "extra") for p in body.value)):
-        raise HTTPException(400, "места: [{console: ps4|ps5, kind: primary|extra}]")
     async with d.acquire() as con, con.transaction():
         await con.execute("INSERT INTO ps.settings (key, value, updated_by) VALUES ($1,$2::jsonb,$3) ON CONFLICT (key) DO "
                           "UPDATE SET value=EXCLUDED.value, updated_by=EXCLUDED.updated_by, updated_at=now()",

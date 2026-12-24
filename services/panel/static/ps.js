@@ -159,18 +159,8 @@ function psStock(d, reload) {
       h("td", { class: "r" }, +a.codes_left ? num(a.codes_left) : h("span", { class: "badge bad" }, "нет")),
       h("td", { class: "r" }, rub(+a.cost)), h("td", { class: "r" }, rub(+a.revenue)), h("td", { class: "r" }, moneyCell(+a.result)), act(a)) })
     : h("div", { class: "empty" }, "Учёток PS пока нет — добавьте первую формой выше.");
-  return h("div", {}, psPlacesCard(d, reload), form, suppliers, card("Учётки PS", table),
+  return h("div", {}, form, suppliers, card("Учётки PS", table),
     h("div", { class: "foot-note muted" }, "Итог учётки — выручка заказов, выданных с неё, минус вся закупка (учётка, подписки, повышения) и затраты замен. Одна продажа с учётки обычно в минусе: подбор места сначала заполняет учётки, где уже есть продажи."));
-}
-
-function psPlacesCard(d, reload) {
-  const cur = d.settings.places, four = cur.length >= 4;
-  const LAYOUTS = { four: [{ console: "ps4", kind: "primary" }, { console: "ps4", kind: "primary" }, { console: "ps5", kind: "primary" }, { console: "ps5", kind: "primary" }],
-    two: [{ console: "ps4", kind: "primary" }, { console: "ps5", kind: "primary" }] };
-  return card("Места на новой учётке", h("div", { class: "card-hint" }, "Макс 23.12: на учётку 4 консоли — 2 PS4 и 2 PS5, каждой свой резервный код; основного и дополнительного места нет, инструкция одна на PS4 и одна на PS5. Если вторая консоль вида не заработает — переключите на 1+1. Касается только новых учёток."),
-    h("div", { class: "seg" }, [["four", "2 PS4 + 2 PS5"], ["two", "1 PS4 + 1 PS5"]].map(([k, l]) => h("button", { class: (k === "four") === four ? "on" : "", onclick: async () => {
-      try { await api("/api/ps/settings/places", { method: "PUT", body: { value: LAYOUTS[k] } }); toast("Сохранено"); reload(); } catch (e) { alert(e.message); }
-    } }, l))));
 }
 
 function psPurchaseDialog(a, d, reload) {
