@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from services.panel import cards
+from services.panel import cards, psdb
 
 CFG = dict(cards.DEFAULTS)
 NOW = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
@@ -124,11 +124,76 @@ def test_prompts():
     assert "TV showing" in p and "ИГРЫ НА ВСЮ ЗИМУ" in p and "больше снега" in p and "emerald" in p
 
 
+def test_ps_rules():
+    assert (cards.ps_console("UA-P3-PS5-D-EA-12"), cards.ps_tariff("UA-P3-PS5-D-EA-12")) == ("ps5", ("deluxe", True))
+    assert (cards.ps_console("UA-P3-PS4-X-12"), cards.ps_tariff("UA-P3-PS4-X-12")) == ("ps4", ("extra", False))
+    with pytest.raises(ValueError):
+        cards.ps_console("console")
+    assert cards.is_ps_title("PS Plus Deluxe PS5 на 12 месяцев") and cards.is_ps_title("Подписка PlayStation Plus Extra")
+    assert not cards.is_ps_title("Подписка PS Plus и Xbox Game Pass") and not cards.is_ps_title("Xbox Game Pass Ultimate")
+    f = cards.ps_fields("UA-P3-PS4-D-12")
+    assert (f["SubscriptionType"], f["Platform"], f["Type"], f["Localization"]) == ("PlayStation Plus", "PlayStation 4", "Подписка", None)
+    c = {"shop": "PREMIUM MARKET", "plat": "ps", "product": "UA-P3-PS5-D-EA-12", "months": 12, "price_rub": 3690,
+         "occasion": "Новый год", "highlight": "Гарантия"}
+    t = cards.ps_cover_texts(c)
+    assert t == {"ribbon": "НОВОГОДНЕЕ ПРЕДЛОЖЕНИЕ", "title": "PS PLUS DELUXE", "sub": "PS5", "big": "12 МЕСЯЦЕВ",
+                 "badge": "3690 ₽", "tag": "+ EA PLAY"}
+    p = cards.photo_prompt("PM", "cover", c, {"cover": t})
+    assert "PlayStation-style" in p and "Xbox Wireless" not in p and "\"PS PLUS DELUXE\"" in p and "emerald" in p
+    assert "Xbox Wireless" in cards.photo_prompt("PM", "cover", dict(c, plat="xbox"), {"cover": t})
+    # в фид: поля PlayStation, контакты — с объявления магазина, локализации нет
+    new = [{"ad_key": "PM-PS-20261225-00009", "product": "UA-P3-PS5-D-EA-12", "plat": "ps", "title": "PS Plus Deluxe + EA PS5 12 мес",
+            "description": "<p>Текст</p>", "price_rub": 3690, "months": 12, "city": "Москва", "images": ["https://x/p1.jpg"]}]
+    xml, st_ = cards.build_feed(FEED.encode(), {1001: {"title": "x", "price": 990}}, {}, set(), {}, new)
+    n = [a for a in ET.fromstring(xml).findall("Ad") if a.findtext("Id") == "PM-PS-20261225-00009"][0]
+    assert (n.findtext("Category"), n.findtext("GoodsType"), n.findtext("Type"), n.findtext("EditionType"),
+            n.findtext("SubscriptionType"), n.findtext("Platform"), n.findtext("SubscriptionPeriod")) == (
+        "Игры, приставки и программы", "Игры для приставок", "Подписка", "Цифровой", "PlayStation Plus", "PlayStation 5",
+        "12 месяцев")
+    assert (n.findtext("ContactPhone"), n.findtext("ManagerName"), n.findtext("AdType"), n.findtext("Address")) == (
+        "000", "М", "Продаю своё", "Москва")
+    assert n.find("Localization") is None and st_["added"] == ["PM-PS-20261225-00009"]
+
+
+def test_caption_fit_and_ps_facts():
+    # 25.12: срез по 50 символам дал на картинке «…трофеи и сохранения с»
+    assert cards.fit("короткая", 30) == "короткая"
+    assert cards.fit("Играете со своего профиля — трофеи и сохранения с вами", 50) == "Играете со своего профиля"
+    assert cards.fit("Играете со своего личного аккаунта на любой консоли", 38) == "Играете со своего личного аккаунта"
+    assert cards.fit("Сохранения и трофеи остаются на вашем аккаунте навсегда", 50) == "Сохранения и трофеи остаются на вашем аккаунте"
+    from shared import ps
+    r = cards.ps_rules_text(ps.RULES)
+    assert r.startswith("Игры скачиваем с предоставленного аккаунта; играем исключительно") and r.endswith("в чат.")
+    assert "клиент" not in r and "📌" not in r and "💚" not in r
+    assert cards.ps_rules_text("просто текст без пунктов") == "просто текст без пунктов"
+
+
+def test_write_text_ps_limits():
+    """Описание PS длиннее 2000 и длинная подпись — переспрашиваем; на последней попытке подпись подрезаем по смыслу."""
+    calls = []
+    long_sub = "Играете со своего профиля — трофеи и сохранения с вами"
+
+    class LLM:
+        async def chat(self, messages, **kw):
+            calls.append(json.loads(messages[-1]["content"]))
+            body = "Аккаунт с подпиской на вашу консоль. " * (70 if len(calls) == 1 else 12)
+            return json.dumps({"title": "PS Plus Deluxe PS5 на 12 месяцев", "description_html": f"<p>{body}Цена 2890 ₽.</p>",
+                               "gift": {"title": "подарок", "sub": ""}, "guarantee": {"title": "поддержка", "sub": ""},
+                               "profile": {"title": "подключение за 5 минут", "sub": long_sub}})
+
+    c = {"shop": "GameNonStop", "plat": "ps", "product": "UA-P3-PS5-D-12", "months": 12, "price_rub": 2890}
+    t = asyncio.run(cards.write_text(LLM(), c, {"title": "PS Plus Deluxe · PS5 · 12 мес", "note": ""}, None, [], False))
+    assert len(calls) == 3
+    assert "знаков" in calls[1]["ошибка_прошлого_ответа"] and "длиннее 50" in calls[2]["ошибка_прошлого_ответа"]
+    assert t["texts"]["profile"] == {"title": "ПОДКЛЮЧЕНИЕ ЗА 5 МИНУТ", "sub": "Играете со своего профиля"}
+    assert len(cards.plain(t["description"])) < 600
+
+
 # ---------- сквозной прогон на тестовой базе ----------
 
 DB_URL = os.environ.get("CARDS_TEST_DATABASE_URL")
 STUBS = """
-DROP SCHEMA IF EXISTS cards CASCADE;
+DROP SCHEMA IF EXISTS cards, psv CASCADE;
 CREATE SCHEMA IF NOT EXISTS panel; CREATE SCHEMA IF NOT EXISTS catalog; CREATE SCHEMA IF NOT EXISTS catalog2;
 DROP TABLE IF EXISTS panel.avito_ads, panel.avito_items_daily, panel.avito_bids, panel.sales, panel.bidder_working,
     catalog.products, catalog.prices, catalog2.products, catalog2.prices;
@@ -377,3 +442,130 @@ def test_cards_flow_real_db(monkeypatch, tmp_path):
         run(cards.settings(d))
         with pytest.raises(RuntimeError, match="не на файл в нашем бакете"):
             run(cards.publish(d, "GameNonStop", dict(run(cards.settings(d)), paused=False)))
+
+
+# виды psv — как в psdb.SCHEMA, только то, что читают «Карточки» и правка объявлений
+PSV = f"""
+CREATE SCHEMA IF NOT EXISTS psv;
+CREATE OR REPLACE VIEW psv.avito_ads AS SELECT * FROM panel.avito_ads
+    WHERE title ~* $re${psdb.PS_TITLE}$re$ AND title !~* $re${psdb.NOT_PS}$re$ OFFSET 0;
+CREATE OR REPLACE VIEW psv.avito_items_daily AS SELECT * FROM panel.avito_items_daily WHERE item_id IN (SELECT item_id FROM psv.avito_ads) OFFSET 0;
+CREATE OR REPLACE VIEW psv.avito_bids AS SELECT * FROM panel.avito_bids WHERE item_id IN (SELECT item_id FROM psv.avito_ads) OFFSET 0;
+CREATE OR REPLACE VIEW psv.sales AS SELECT * FROM panel.sales WHERE item_id IN (SELECT item_id FROM psv.avito_ads) OFFSET 0;
+"""
+
+
+@pytest.mark.skipif(not DB_URL, reason="нужна тестовая база: CARDS_TEST_DATABASE_URL")
+def test_cards_ps_real_db(monkeypatch, tmp_path):
+    """PlayStation (25.12): тот же экран с ?plat=ps — товары кабинета PS, текст без Xbox, в фиде поля PlayStation."""
+    import asyncpg
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from services.panel import deps
+    from shared import ps
+
+    for code in ("GNS", "PM"):
+        (tmp_path / "refs" / code).mkdir(parents=True)
+        for f in cards.REFS[code].values():
+            (tmp_path / "refs" / code / f).write_bytes(b"png")
+    world = {"calls": [], "active": {1001: {"title": "Подписка xbox game pass ultimate", "price": 990}},
+             "current": {"upload_id": 10, "status": "success"}, "triggered": 0, "items": {}, "fees": [],
+             "bucket": {"f/GNS.xml": FEED.encode()}, "alerts": []}
+    tasks, prompts = [], []
+
+    async def put(http, s_, name, body, ctype):
+        world["bucket"][name] = body
+
+    async def fetch(url):
+        return world["bucket"][url.split("/bkt/", 1)[1]]
+
+    class LLM:
+        async def chat(self, messages, **kw):
+            task = json.loads(messages[-1]["content"])
+            tasks.append((messages[0]["content"], task))
+            title = "Xbox и PS Plus Deluxe PS5 12 мес" if len(tasks) == 1 else "PS Plus Deluxe + EA Play PS5 на 12 месяцев"
+            return json.dumps({"title": title,
+                               "description_html": "<p>" + "Аккаунт с подпиской на вашу консоль. " * 12
+                                                   + f"Цена {task['цена_за_весь_срок']}.</p>",
+                               "gift": {"title": "подарок", "sub": ""}, "profile": {"title": "своя консоль", "sub": "5 минут"},
+                               "guarantee": {"title": "поддержка", "sub": "пишите в чат"}})
+
+    async def draw(http, model, prompt, ref):
+        prompts.append(prompt)
+        return jpeg(), 0.2
+
+    monkeypatch.setattr(cards, "ROOT", tmp_path)
+    monkeypatch.setattr(cards.analytics, "_client", lambda prefix: FakeAvito(world))
+    monkeypatch.setattr(cards.mirror, "settings", lambda: {"BUCKET": "bkt", "KEY_ID": "k", "SECRET": "s", "KEY": "x"})
+    monkeypatch.setattr(cards.mirror, "put", put)
+    monkeypatch.setattr(cards, "fetch", fetch)
+    monkeypatch.setattr(cards, "draw", draw)
+    cards._feed_cache.clear()
+
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.db = await asyncpg.create_pool(DB_URL, min_size=1, max_size=3)
+        async with app.state.db.acquire() as con:
+            await con.execute(STUBS)
+            await con.execute("DROP SCHEMA IF EXISTS ps CASCADE")
+            await con.execute(ps.SCHEMA)
+            await con.execute(PSV)
+            await con.execute(cards.SCHEMA)
+            await con.execute(cards.SCHEMA)
+            # Xbox-карточка не должна попасть в экран PS
+            await con.execute("INSERT INTO cards.items (shop, ad_key, product, months, price_rub, title, status) VALUES "
+                              "('GameNonStop', 'GNS-CARD-1', 'console', 12, 4390, 'Xbox карточка', 'draft')")
+        yield
+        await app.state.db.execute("DROP SCHEMA IF EXISTS psv CASCADE")     # виды держат panel.*, другим тестам мешают
+        await app.state.db.close()
+
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(cards.router)
+    app.dependency_overrides[deps.user] = lambda: {"login": "test", "must_change": False}
+    with TestClient(app) as c:
+        d = app.state.db
+        run = lambda coro: c.portal.call(lambda: coro)
+        ok = lambda r: r.json() if r.status_code == 200 else pytest.fail(f"{r.status_code} {r.text}")
+
+        o = ok(c.get("/api/cards?plat=ps"))
+        assert o["plat"] == "ps" and o["items"] == []
+        pm = [s_ for s_ in o["shops"] if s_["shop"] == "PREMIUM MARKET"][0]
+        assert [p["code"] for p in pm["products"]][:2] == ["UA-P3-PS4-D-12", "UA-P3-PS5-D-12"] and len(pm["products"]) == 8
+        assert pm["products"][1]["months"] == [{"months": 12, "price": 2890}]
+        assert [i["title"] for i in ok(c.get("/api/cards"))["items"]] == ["Xbox карточка"]
+        # позиции PS — только из кабинета PS и со своим сроком; скрытую не продаём
+        assert c.post("/api/cards/new?plat=ps", json={"shop": "GameNonStop", "product": "console", "months": 12}).status_code == 400
+        assert c.post("/api/cards/new?plat=ps", json={"shop": "GameNonStop", "product": "UA-P3-PS5-D-12", "months": 6}).status_code == 400
+        run(d.execute("UPDATE ps.skus SET show='off' WHERE sku='UA-P3-PS4-X-12'"))
+        assert c.post("/api/cards/new?plat=ps", json={"shop": "GameNonStop", "product": "UA-P3-PS4-X-12", "months": 12}).status_code == 400
+        assert c.post("/api/cards/new", json={"shop": "GameNonStop", "product": "UA-P3-PS5-D-12", "months": 12}).status_code == 400
+        r = ok(c.post("/api/cards/new?plat=ps", json={"shop": "GameNonStop", "product": "UA-P3-PS5-D-EA-12", "months": 12,
+                                                      "occasion": "Новый год", "highlight": "Гарантия", "photos": 2}))
+        it = run(d.fetchrow("SELECT * FROM cards.items WHERE id=$1", r["ids"][0]))
+        assert (it["plat"], it["price_rub"], it["months"]) == ("ps", 3690, 12) and it["ad_key"].startswith("GNS-PS-")
+        for _ in range(20):
+            if not run(cards.gen_step(d, LLM(), object(), "gpt-image-2")):
+                break
+        it = run(d.fetchrow("SELECT * FROM cards.items WHERE id=$1", r["ids"][0]))
+        assert (it["status"], it["title"]) == ("draft", "PS Plus Deluxe + EA Play PS5 на 12 месяцев")
+        sys_, task = tasks[-1]
+        assert len(tasks) == 2 and "Xbox" in task["ошибка_прошлого_ответа"]          # название с Xbox — переписала
+        assert "PlayStation Plus" in sys_ and "Слово Xbox не пиши" in sys_ and "PS Plus" in task["верни"]["title"]
+        assert "резервный код" in task["образец"]["text"] and "PlayStation 5" in task["образец"]["text"]
+        # без пошаговой инструкции консоли и без «клиента» — 25.12 нейросеть переписывала их в объявление
+        assert "общий доступ" in task["образец"]["text"] and "Вы добавляете" in task["образец"]["text"]
+        assert "клиент" not in task["образец"]["text"].lower() and "1️⃣" not in task["образец"]["text"]
+        assert "Правила: Игры скачиваем" in task["образец"]["text"] and len(task["образец"]["text"]) < 1200
+        assert task["товар"] == "PS Plus Deluxe + EA Play · PS5 · 12 мес" and task["подарок"] == ""
+        assert len(prompts) == 2 and all("PlayStation-style" in p and "Xbox Wireless" not in p for p in prompts)
+        assert "\"PS PLUS DELUXE\"" in prompts[0] and "\"+ EA PLAY\"" in prompts[0]
+        o = ok(c.get("/api/cards?plat=ps"))
+        assert [i["id"] for i in o["items"]] == r["ids"] and o["items"][0]["photos"][0]["role"] == "cover"
+        # выкладка: в фиде ГНС — поля PlayStation
+        ok(c.post(f"/api/cards/{r['ids'][0]}/approve?plat=ps", json={}))
+        run(cards.publish(d, "GameNonStop", run(cards.settings(d))))
+        ad = [a for a in ET.fromstring(world["bucket"]["f/GNS.xml"]).findall("Ad") if a.findtext("Id") == it["ad_key"]][0]
+        assert (ad.findtext("SubscriptionType"), ad.findtext("Platform"), ad.findtext("Price")) == ("PlayStation Plus", "PlayStation 5", "3690")
+        assert ad.findtext("Title") == "PS Plus Deluxe + EA Play PS5 на 12 месяцев" and ad.find("Localization") is None
+

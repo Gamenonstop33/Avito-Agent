@@ -6,6 +6,12 @@
 const CARD_STATUS = { queued: "в очереди", generating: "рисуется", limit: "ждёт лимита", draft: "черновик", failed: "ошибка",
   approved: "ждёт выкладки", publishing: "выкладывается", live: "работает", removing: "снимается", removed: "снято" };
 const CARD_PRODUCT = { console: "консоль", pc: "ПК", personal: "на аккаунт клиента" };
+// товар карточки: у Xbox — код прайса, у PlayStation — позиция кабинета PS (UA-P3-PS5-D-EA-12)
+function cardProduct(code) {
+  const m = /-PS([45])-([DXE])(-EA)?-/.exec(code || "");
+  if (m) return `PS Plus ${{ D: "Deluxe", X: "Extra", E: "Essential" }[m[2]]}${m[3] ? " + EA Play" : ""} · PS${m[1]}`;
+  return CARD_PRODUCT[code] || code;
+}
 const CARD_OTHER = "__other";
 const usd = (x) => `$${Number(x || 0).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
@@ -55,7 +61,6 @@ function cardsBody(d, reload) {
     h("button", { class: "btn small", onclick: () => cardsSave({ paused: false }, reload, "Пауза снята") }, "Снять паузу")));
   for (const e of d.errors) out.push(warn(`${when(e.at)} · ${e.ref}: ${e.detail?.msg || ""}`));
   const live = by("live", "removing");
-  if (d.ps) out.push(warn(d.ps));   // PlayStation: тот же экран, карточек PS пока нет
   out.push(h("div", { class: "tiles-box" }, h("div", { class: "tiles dash-tiles" },
     cardTile("Картинки сегодня", `лимит ${usd(cfg.day_limit_usd)} в день (МСК)`, usd(d.spent_today),
       `≈ ${usd(d.est_photo)} за картинку, хватит ещё на ${Math.max(0, Math.floor((cfg.day_limit_usd - d.spent_today) / d.est_photo))}`),
@@ -64,7 +69,6 @@ function cardsBody(d, reload) {
       by("limit").length ? `ждут лимита: ${by("limit").length}` : ""),
     cardTile("Работают", "новые объявления в Avito", num(live.length),
       live.length ? `контактов ${num(live.reduce((a, i) => a + (i.stats?.contacts || 0), 0))}, потрачено ${rub(live.reduce((a, i) => a + (i.stats?.spend || 0), 0))}` : ""))));
-  if (d.ps) return [...out, cardsUploads(d)];
   out.push(cardsForm(d, reload));
   const work = by("queued", "generating", "limit");
   if (work.length) out.push(h("div", { class: "card" }, h("h3", {}, "Рисуются"), cardsTable(work, false, reload)));
@@ -125,7 +129,7 @@ function cardsForm(d, reload) {
   const est = h("div", { class: "card-hint" });
   const S = () => d.shops.find((s) => s.shop === shop.value) || d.shops[0];
   const fillProducts = () => {
-    product.replaceChildren(...S().products.map((p) => h("option", { value: p.code }, `${CARD_PRODUCT[p.code] || p.code} — ${p.title}`)));
+    product.replaceChildren(...S().products.map((p) => h("option", { value: p.code }, CARD_PRODUCT[p.code] ? `${CARD_PRODUCT[p.code]} — ${p.title}` : p.title)));
     [city, cityOwn, cityVal] = cardPick("city", S().cities, S().cities[0]);
     cityBox.replaceChildren(city, cityOwn);
     fillMonths();
@@ -191,7 +195,7 @@ function cardDraft(i, d, reload) {
     } catch (e) { alert(e.message); }
   };
   return h("div", { class: "card cards-draft" },
-    h("h3", {}, `№${i.id} · ${i.shop} · ${CARD_PRODUCT[i.product] || i.product}, ${i.months} мес, ${rub(i.price_rub)}`,
+    h("h3", {}, `№${i.id} · ${i.shop} · ${cardProduct(i.product)}, ${i.months} мес, ${rub(i.price_rub)}`,
       h("span", { class: "badge" + (i.status === "failed" ? " off" : "") }, CARD_STATUS[i.status]),
       h("span", { class: "more muted" }, [i.occasion, i.highlight, i.city].filter(Boolean).join(" · ") + ` · картинки ${usd(i.cost_usd)}`)),
     i.error ? h("div", { class: "err" }, i.error) : "",
@@ -230,7 +234,7 @@ function cardsTable(items, withStats, reload) {
       acts.push(h("button", { class: "btn small", onclick: () => confirm("Убрать из очереди?") && cardAct(`/api/cards/${i.id}/remove`, {}, reload, "Убрано") }, "Убрать"));
     }
     return h("tr", {}, h("td", {}, i.id), h("td", {}, i.shop === "GameNonStop" ? "ГНС" : "Премиум"),
-      h("td", { class: "wrap", style: "min-width:240px" }, name, h("div", { class: "muted" }, `${CARD_PRODUCT[i.product] || i.product}, ${i.months} мес, ${rub(i.price_rub)}`)),
+      h("td", { class: "wrap", style: "min-width:240px" }, name, h("div", { class: "muted" }, `${cardProduct(i.product)}, ${i.months} мес, ${rub(i.price_rub)}`)),
       h("td", { class: "wrap" }, CARD_STATUS[i.status] || i.status, i.reason && i.status !== "live" ? h("div", { class: "muted" }, i.reason) : "",
         i.error ? h("div", { class: "err" }, i.error) : "", i.need_upload ? h("div", { class: "muted" }, "правки уйдут в ближайшую выкладку") : ""),
       ...(withStats ? [h("td", {}, i.published_at ? when(i.published_at) : "—"), h("td", {}, num(s.views)), h("td", {}, num(s.contacts)),
@@ -306,7 +310,6 @@ async function adsLoad(box, openId) {
   box.replaceChildren(h("div", { class: "empty" }, "Загрузка…"));
   let d;
   try { d = await api("/api/cards/ads"); } catch (e) { box.replaceChildren(h("div", { class: "empty" }, e.message)); return; }
-  if (d.ps) { box.replaceChildren(h("div", { class: "empty" }, d.ps)); return; }
   const editor = h("div", {});
   const q = h("input", { class: "cell-in", placeholder: "поиск: название или номер", style: "max-width:260px" });
   const shop = cardSel("shop", [["", "Оба магазина"], ...Object.keys(d.next).map((s) => [s, s])], "");

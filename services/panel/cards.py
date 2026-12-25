@@ -17,7 +17,14 @@
    - контакт и больше 10 просмотров — 9 ₽ (8–10) и догружаем остальные фото;
    - от 20 просмотров и больше 2 контактов — 18 ₽ (16–20);
    - без контактов: потрачено 500 ₽ или прошло 3 дня — снимаем (Леонид: «снимается само»).
-   Ставку поменяли руками — дальше её не трогаем. 2+ продажи за 30 дней — объявление дальше ведёт биддер."""
+   Ставку поменяли руками — дальше её не трогаем. 2+ продажи за 30 дней — объявление дальше ведёт биддер.
+6. PlayStation (25.12, Леонид: «сделай все, чтобы запустится сразу после инфы от него»): тот же экран и тот же путь, что у
+   Xbox (?plat=ps). Товар — позиция кабинета PS (ps.skus, без скрытых), цена — его прайс, срок — срок позиции. Поля Avito —
+   из справочника автозагрузки (Игры для приставок → Подписка → PlayStation Plus, платформа PS4/PS5), контакты и вид
+   объявления — с объявления того же магазина. Название обязательно с PS и без Xbox — по нему бот и разделы PS узнают
+   объявление (ps_bot.is_ps_title, psdb). Факты для текста — из кабинета PS (суть подключения и правила; пошаговая
+   инструкция консоли — только в чат после оплаты), образца на Avito нет. Описание PS — до 2000 знаков.
+   Ведение ставок — то же правило Макса; биддер PS не ведёт, поэтому передачи биддеру у PS нет (продажи PS не в panel.sales)."""
 import asyncio
 import base64
 import hashlib
@@ -46,6 +53,13 @@ router = APIRouter(prefix="/api/cards")
 MSK = timezone(timedelta(hours=3))
 ROOT = Path(__file__).resolve().parents[2] / "data" / "cards"
 CODE = {"GameNonStop": "GNS", "PREMIUM MARKET": "PM"}
+# PlayStation: значения полей — GET /autoload/v1/user-docs/node/igry_dlia_pristavok/fields (25.12); локализация необязательна
+PS_FEED = {"Category": "Игры, приставки и программы", "GoodsType": "Игры для приставок", "Type": "Подписка",
+           "EditionType": "Цифровой", "SubscriptionType": "PlayStation Plus", "Localization": None}
+PS_PLATFORM = {"ps4": "PlayStation 4", "ps5": "PlayStation 5"}
+PS_RX = re.compile(r"(?i)playstation|play\s*station|(?<![a-zа-я])ps\s*[45](?!\d)|ps\s*plus|плейст[еэ]йш")   # = ps_bot.PS_TITLE
+XBOX_RX = re.compile(r"(?i)xbox|x\s*box|иксбокс")                                                       # = psdb.NOT_PS
+PS_DESC_MAX = 2000                   # знаков: просим 700–1500; 25.12 без ограничения вышло 2500 с инструкцией консоли
 PREFIX = {shop: prefix for shop, _, _, prefix in SHOPS}
 CATALOG = {shop: cat for shop, _, cat, _ in SHOPS}
 HOST = "storage.yandexcloud.net"
@@ -81,6 +95,9 @@ COMMON = ("Use the attached image only as a brand style reference (color palette
           "shown MUST be a black Xbox Wireless Controller: asymmetric offset thumbsticks (left stick high, D-pad low-left), "
           "colored A B X Y buttons on the right, round Xbox guide button on top; never a PlayStation-style controller with "
           "symmetric sticks, never a touchpad. ")
+COMMON_PS = COMMON.split(" Any gamepad shown MUST")[0] + (
+    " Any gamepad shown MUST be a modern PlayStation-style wireless controller: symmetric thumbsticks, a touchpad in the "
+    "center, shape buttons on the right; never an Xbox controller. No PlayStation or Sony logos. ")
 DEFAULTS = {
     "day_limit_usd": 10,                     # Леонид 24.12: «лимит на генерацию в день, по умолчанию 10$ (~11 объявлений)»
     "test_photos": 2, "full_photos": 5,      # Макс 24.12: тест — 1–2 фото, «стрельнуло» — догружаем
@@ -139,6 +156,8 @@ CREATE TABLE IF NOT EXISTS cards.edits (
     upload_id bigint, error text, created_by text,
     created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), done_at timestamptz);
 CREATE UNIQUE INDEX IF NOT EXISTS edits_pending ON cards.edits (avito_id) WHERE status = 'pending';
+-- 25.12: карточки PlayStation — тот же путь, товар — позиция ps.skus
+ALTER TABLE cards.items ADD COLUMN IF NOT EXISTS plat text NOT NULL DEFAULT 'xbox';
 CREATE TABLE IF NOT EXISTS cards.edit_photos (
     id bigserial PRIMARY KEY, shop text NOT NULL, path text NOT NULL, url text, created_by text,
     created_at timestamptz NOT NULL DEFAULT now());
@@ -178,6 +197,53 @@ def product_of(title: str) -> str:
     if re.search(r"(?<![а-яa-z])(пк|pc)(?![а-яa-z])|компьютер", t) and not re.search(r"xbox one|series|консол|xbox и", t):
         return "pc"
     return "console"
+
+
+def is_ps_title(title: str) -> bool:
+    return bool(title and PS_RX.search(title) and not XBOX_RX.search(title))
+
+
+CAP_TAIL = re.compile(r"(?i)(?:\s+(?:и|а|но|или|в|во|с|со|на|для|от|по|к|ко|у|о|об|из|за|без|до|не))+$")
+CAP = {"title": 30, "sub": 50}        # подписи картинок: просим 26 / 45, длиннее — переспрашиваем, потом подрезаем
+
+
+def fit(s: str, n: int) -> str:
+    """Подпись на картинку не длиннее n и без обрубка в конце (25.12: срез по 50 символам дал «…трофеи и сохранения с»):
+    режем по смысловой границе (тире, запятая), иначе по слову, висящие предлоги и союзы убираем."""
+    s = re.sub(r"\s+", " ", s or "").strip()
+    if len(s) <= n:
+        return s
+    head = s[:n + 1]
+    for sep in (" — ", " – ", " - ", ", ", "; ", ": ", ". "):
+        k = head.rfind(sep)
+        if k >= n // 2:
+            return CAP_TAIL.sub("", s[:k]).rstrip(" ,;:—–-.")
+    k = head.rfind(" ")
+    return CAP_TAIL.sub("", s[:k] if k > 0 else s[:n]).rstrip(" ,;:—–-.")
+
+
+def ps_rules_text(rules: str) -> str:
+    """Правила из кабинета PS одной строкой: только пункты списка, без заголовка «для клиента» и эмодзи."""
+    rx = re.compile(r"^\s*(?:[•*\-–—]|\d+[.)])\s+")
+    pts = [rx.sub("", line).strip().rstrip(".") for line in (rules or "").splitlines() if rx.match(line)]
+    pts = [p if i == 0 else p[:1].lower() + p[1:] for i, p in enumerate(pts)]
+    return "; ".join(pts) + "." if pts else plain(rules)
+
+
+def ps_console(sku: str) -> str:
+    """UA-P3-PS5-D-EA-12 → ps5 (shared.ps.sku)."""
+    m = re.search(r"-(PS[45])-", sku or "")
+    if not m:
+        raise ValueError(f"не понял консоль в позиции «{sku}»")
+    return m.group(1).lower()
+
+
+def ps_tariff(sku: str) -> tuple[str, bool]:
+    m = re.search(r"-PS[45]-([A-Z])(-EA)?-", sku or "")
+    tariff = {"D": "deluxe", "X": "extra", "E": "essential"}.get(m.group(1) if m else "")
+    if not tariff:
+        raise ValueError(f"не понял тариф в позиции «{sku}»")
+    return tariff, bool(m.group(2))
 
 
 ALLOWED_TAGS = {"p", "br", "strong", "em", "ul", "ol", "li"}
@@ -271,9 +337,21 @@ def template(root: ET.Element, product: str) -> ET.Element | None:
     return ads[0] if ads else None
 
 
-def new_ad(tpl: ET.Element, c: dict) -> ET.Element:
+def shop_template(root: ET.Element) -> ET.Element | None:
+    """Для PlayStation: контакты и вид объявления — с любого объявления магазина (поля товара — PS_FEED)."""
+    ads = sorted(root.findall("Ad"), key=lambda a: (a.find("ManagerName") is None, a.find("ContactPhone") is None,
+                                                   a.findtext("Category") != PS_FEED["Category"]))
+    return ads[0] if ads else None
+
+
+def ps_fields(sku: str) -> dict:
+    return {**PS_FEED, "Platform": PS_PLATFORM[ps_console(sku)]}
+
+
+def new_ad(tpl: ET.Element, c: dict, over: dict | None = None) -> ET.Element:
     ad = ET.Element("Ad")
     vals = {t: tpl.findtext(t) for t in COPY_TAGS}
+    vals.update(over or {})
     vals.update(Id=c["ad_key"], ListingFee="Package", Title=c["title"], Description=c["description"],
                 Price=str(c["price_rub"]), MultiItem="Нет", SubscriptionPeriod=months_text(c["months"]),
                 Address=c.get("city") or None, ContactMethod="В сообщениях")
@@ -333,10 +411,11 @@ def build_feed(old_xml: bytes, active: dict[int, dict], id_map: dict[str, int], 
         out.append(ad)
         st["kept"].append(aid)
     for c in new:
-        tpl = template(root, c["product"])
+        ps_ = c.get("plat") == "ps"
+        tpl = shop_template(root) if ps_ else template(root, c["product"])
         if tpl is None:
             raise ValueError(f"в фиде нет образца для товара «{c['product']}»")
-        out.append(new_ad(tpl, c))
+        out.append(new_ad(tpl, c, ps_fields(c["product"]) if ps_ else None))
         st["added"].append(c["ad_key"])
     ids = [a.findtext("Id") for a in out.findall("Ad")]
     if len(ids) != len(set(ids)):
@@ -404,12 +483,45 @@ async def reference_ad(d, shop: str, product: str) -> dict | None:
     return None
 
 
+async def ps_reference(d, sku: str) -> dict:
+    """Образец фактов для текста PS: объявлений PS на Avito нет — факты из кабинета PS (как подключаем, правила)."""
+    # 25.12: пошаговую инструкцию консоли сюда не кладём — нейросеть переписывала её в объявление целиком (2500 знаков,
+    # «клиент добавляет…»); инструкция уходит в чат после оплаты, в объявлении — суть подключения и правила, на «вы»
+    from shared import ps
+    console = ps_console(sku)
+    tariff, ea = ps_tariff(sku)
+    rules = await d.fetchval("SELECT text FROM ps.templates WHERE code='rules'") or ps.RULES
+    games = await d.fetchval("SELECT count(*) FROM ps.games") if await d.fetchval("SELECT to_regclass('ps.games')") else 0
+    what = {"deluxe": "всё из Extra (каталог игр PS4 и PS5, сетевая игра) плюс каталог классики и пробные версии новинок",
+            "extra": "каталог игр PS4 и PS5 и сетевая игра", "essential": "сетевая игра и игры месяца"}[tariff]
+    facts = [f"Тариф {ps.TARIFF_NAME[tariff]}{' + EA Play (каталог игр EA)' if ea else ''}: {what}.",
+             f"Консоль: {console.upper()}. Регион аккаунта: Украина.",
+             "Как подключаем: после оплаты сразу в чат приходят логин, пароль и резервный код аккаунта с подпиской. "
+             "Вы добавляете этот аккаунт на свою консоль и включаете на нём общий доступ к консоли, скачиваете игры с него "
+             "и играете со своего личного аккаунта (сохранения и трофеи — на вашем). "
+             f"Пошаговая инструкция для {PS_PLATFORM[console]} приходит в чат вместе с данными.",
+             "Правила: " + ps_rules_text(rules)]
+    if games and tariff != "essential":
+        facts.append(f"В каталоге Extra сейчас около {games // 10 * 10} игр.")
+    return {"item_id": None, "title": ps.title(console, tariff, ea, 12), "text": plain("\n".join(facts))[:3000]}
+
+
 async def product_info(d, shop: str, product: str) -> dict:
     r = await d.fetchrow(f"SELECT title, note FROM {CATALOG[shop]}.products WHERE code=$1", product)
     if not r:
         raise HTTPException(400, "нет такого товара в прайсе")
     note_ = (r["note"] or "").split(";")[0].strip()          # «Игра в подарок от 10 мес» — без розыгрыша с подстановкой
     return {"title": re.sub(r"^[^\wА-Яа-я]+", "", r["title"] or "").strip(), "note": note_ if "{" not in note_ else ""}
+
+
+def ps_cover_texts(c: dict) -> dict:
+    tariff, ea = ps_tariff(c["product"])
+    tag = "+ EA PLAY" if ea else ""
+    if c.get("highlight") == "Скидка":
+        tag = f"{round(c['price_rub'] / c['months'])} ₽ В МЕСЯЦ"
+    return {"ribbon": RIBBON.get(c.get("occasion") or "", ""), "title": f"PS PLUS {tariff.upper()}",
+            "sub": ps_console(c["product"]).upper(), "big": months_text(c["months"]).upper(), "badge": f"{c['price_rub']} ₽",
+            "tag": tag}
 
 
 def cover_texts(c: dict, product: str, gift: bool) -> dict:
@@ -449,7 +561,7 @@ def photo_prompt(code: str, role: str, c: dict, texts: dict, note_: str | None =
                  "guarantee": "A glossy shield with a check mark and five stars."}[role]
         body = f"{scene} Text: large title {q(t.get('title', ''))}" + (f" and below a smaller line {q(t['sub'])}" if t.get("sub") else "") + "."
     extra = f" Extra wishes from the shop owner (follow them unless they break the rules above): {note_}." if note_ else ""
-    return COMMON + theme + PALETTE[code] + body + extra
+    return (COMMON_PS if c.get("plat") == "ps" else COMMON) + theme + PALETTE[code] + body + extra
 
 
 TEXT_SYS = ("Ты пишешь объявления для Avito, магазин подписок Xbox «{brand}». По-русски, живо и по делу, без воды и без "
@@ -458,9 +570,16 @@ TEXT_SYS = ("Ты пишешь объявления для Avito, магазин
             "телефоны, мессенджеры. Отвечай JSON.")
 
 
+TEXT_SYS_PS = TEXT_SYS.replace("магазин подписок Xbox", "магазин подписок PlayStation Plus") + (
+    " Слово Xbox не пиши нигде.")
+
+
 async def write_text(llm, c: dict, info: dict, ref: dict | None, avoid: list[str], gift: bool) -> dict:
+    ps_ = c.get("plat") == "ps"
     want = {
-        "title": "название объявления, до 50 символов, с «Xbox Game Pass Ultimate» и сроком; не повторяй названия из avoid",
+        "title": ("название объявления, до 50 символов, с «PS Plus», тарифом, консолью (PS4 или PS5) и сроком; без слова "
+                  "Xbox; не повторяй названия из avoid") if ps_ else
+                 "название объявления, до 50 символов, с «Xbox Game Pass Ultimate» и сроком; не повторяй названия из avoid",
         "description_html": ("описание 700–1500 знаков; теги только <p>, <br>, <strong>, <em>, <ul>, <li>; обязательно полная "
                              "цена за весь срок и срок; как подключаем и гарантия — по образцу; в конце — «напишите в чат»"),
         "gift": {"title": "заголовок картинки про повод/подарок, до 26 символов, ВЕРХНИМ регистром", "sub": "строка до 45 символов"},
@@ -472,8 +591,9 @@ async def write_text(llm, c: dict, info: dict, ref: dict | None, avoid: list[str
             "выделить": c.get("highlight") or "", "город": c.get("city") or "", "пожелания": c.get("wishes") or "",
             "образец": ref or "нет — пиши только по вводным", "avoid": avoid[:40], "верни": want}
     last = None
-    for _ in range(3):
-        raw = await llm.chat([{"role": "system", "content": TEXT_SYS.format(brand=BRAND[CODE[c["shop"]]])},
+    for k in range(3):
+        strict = k < 2                   # длина описания PS и подписей: переспрашиваем, на последней попытке — подрезаем
+        raw = await llm.chat([{"role": "system", "content": (TEXT_SYS_PS if ps_ else TEXT_SYS).format(brand=BRAND[CODE[c["shop"]]])},
                               {"role": "user", "content": json.dumps(task, ensure_ascii=False)}],
                              json_mode=True, temperature=0.9, max_tokens=2500)
         try:
@@ -482,12 +602,25 @@ async def write_text(llm, c: dict, info: dict, ref: dict | None, avoid: list[str
             desc = clean_html(str(j.get("description_html") or ""))
             if not 10 <= len(title) <= 50:
                 raise ValueError(f"название {len(title)} симв.")
+            if ps_ and not is_ps_title(title):
+                raise ValueError("в названии нужно PS Plus / PS4 / PS5 и не должно быть Xbox")
+            if ps_ and XBOX_RX.search(plain(desc)):
+                raise ValueError("в описании PlayStation не должно быть Xbox")
             if str(c["price_rub"]) not in plain(desc).replace(" ", "").replace("\u00a0", ""):
                 raise ValueError("в описании нет цены")
             if len(plain(desc)) < 300:
                 raise ValueError("описание короткое")
-            texts = {r: {"title": str((j.get(r) or {}).get("title") or "")[:30].upper(),
-                         "sub": str((j.get(r) or {}).get("sub") or "")[:50]} for r in ("gift", "profile", "guarantee")}
+            if ps_ and strict and len(plain(desc)) > PS_DESC_MAX:
+                raise ValueError(f"описание {len(plain(desc))} знаков — нужно 700–1500, пошаговую инструкцию не переписывай")
+            texts = {}
+            for r in ("gift", "profile", "guarantee"):
+                v = j.get(r) if isinstance(j.get(r), dict) else {}
+                cap = {"title": re.sub(r"\s+", " ", str(v.get("title") or "")).strip().upper(),
+                       "sub": re.sub(r"\s+", " ", str(v.get("sub") or "")).strip()}
+                for f, n in CAP.items():
+                    if strict and len(cap[f]) > n:
+                        raise ValueError(f"подпись картинки «{cap[f]}» длиннее {n} символов")
+                texts[r] = {f: fit(cap[f], n) for f, n in CAP.items()}
             return {"title": title, "description": desc, "texts": texts}
         except (ValueError, TypeError, AttributeError) as e:
             last = e
@@ -549,15 +682,19 @@ def texts_of(c) -> dict | None:
 
 
 async def gen_texts(d, llm, c: dict) -> None:
-    info = await product_info(d, c["shop"], c["product"])
-    gifts = await d.fetchval(f"SELECT gifts FROM {CATALOG[c['shop']]}.prices WHERE product=$1 AND months=$2", c["product"], c["months"])
-    gift = bool(gifts) and bool(info["note"])            # прайс: игра в подарок у консоли от 10 мес
-    ref = await reference_ad(d, c["shop"], c["product"])
+    if c.get("plat") == "ps":
+        ref = await ps_reference(d, c["product"])
+        info, gift = {"title": ref["title"], "note": ""}, False
+    else:
+        info = await product_info(d, c["shop"], c["product"])
+        gifts = await d.fetchval(f"SELECT gifts FROM {CATALOG[c['shop']]}.prices WHERE product=$1 AND months=$2", c["product"], c["months"])
+        gift = bool(gifts) and bool(info["note"])            # прайс: игра в подарок у консоли от 10 мес
+        ref = await reference_ad(d, c["shop"], c["product"])
     avoid = [r["title"] for r in await d.fetch("SELECT title FROM panel.avito_ads WHERE shop=$1 AND status='active' "
                                                "UNION SELECT title FROM cards.items WHERE shop=$1 AND title IS NOT NULL",
                                                c["shop"]) if r["title"]]
     t = await write_text(llm, c, info, ref, avoid, gift)
-    texts = {"cover": cover_texts(c, c["product"], gift), **t["texts"]}
+    texts = {"cover": ps_cover_texts(c) if c.get("plat") == "ps" else cover_texts(c, c["product"], gift), **t["texts"]}
     code = CODE[c["shop"]]
     await d.execute("UPDATE cards.items SET title=$2, description=$3, updated_at=now() WHERE id=$1", c["id"], t["title"],
                     t["description"])
@@ -752,7 +889,8 @@ async def publish(d, shop: str, cfg: dict) -> None:
                 if not ims:
                     continue
                 new.append({"ad_key": c["ad_key"], "product": c["product"], "title": c["title"], "description": c["description"],
-                            "price_rub": c["price_rub"], "months": c["months"], "city": c["city"], "images": ims})
+                            "price_rub": c["price_rub"], "months": c["months"], "city": c["city"], "images": ims,
+                            "plat": c["plat"]})
             from services.panel import adedit
             edits = await adedit.feed_edits(d, eds, http, s, folder)
             xml, st = build_feed(old, active, known, {c["ad_key"] for c in rem}, ours, new, edits)
@@ -999,11 +1137,10 @@ async def prices(d, shop: str) -> list[dict]:
 async def overview(u=Depends(user), d=Depends(db)):
     cfg = await settings(d)
     from services.panel import psdb
-    if psdb.is_ps(d):   # PlayStation: тот же экран; своих карточек у PS пока нет — ждём объявления PS от Макса
-        return {"settings": cfg, "spent_today": round(await spent_today(d), 2), "est_photo": EST_PHOTO, "shops": [],
-                "items": [], "uploads": [], "errors": [], "openai": bool(env("LLM_BACKUP_KEY")), "ps": PS_WAIT}
+    plat = "ps" if psdb.is_ps(d) else "xbox"     # PlayStation: тот же экран, свои карточки и товары кабинета PS
     items = [dict(r) for r in await d.fetch(
-        "SELECT * FROM cards.items WHERE status <> 'removed' OR removed_at > now() - interval '14 days' ORDER BY id DESC LIMIT 300")]
+        "SELECT * FROM cards.items WHERE plat=$1 AND (status <> 'removed' OR removed_at > now() - interval '14 days') "
+        "ORDER BY id DESC LIMIT 300", plat)]
     ph = {}
     for p in await d.fetch("SELECT id, item_id, n, role, status, error, cost_usd, note FROM cards.photos WHERE item_id = ANY($1::bigint[]) "
                            "ORDER BY n", [i["id"] for i in items]):
@@ -1017,28 +1154,46 @@ async def overview(u=Depends(user), d=Depends(db)):
     uploads = [dict(r) for r in await d.fetch("SELECT * FROM cards.uploads ORDER BY id DESC LIMIT 10")]
     errors = [dict(r) for r in await d.fetch("SELECT at, ref, detail FROM cards.log WHERE what='error' AND at > now() - "
                                              "interval '24 hours' ORDER BY id DESC LIMIT 5")]
-    return {"settings": cfg, "spent_today": round(await spent_today(d), 2), "est_photo": EST_PHOTO,
-            "shops": [{"shop": s, "code": CODE[s], "products": [p for p in await prices(d, s) if p["code"] in cfg["products"]],
+    pp = await ps_products(d) if plat == "ps" else None
+    return {"settings": cfg, "spent_today": round(await spent_today(d), 2), "est_photo": EST_PHOTO, "plat": plat,
+            "shops": [{"shop": s, "code": CODE[s], "products": pp if pp is not None else
+                       [p for p in await prices(d, s) if p["code"] in cfg["products"]],
                        "cities": cfg["cities"].get(s, [""])} for s in PREFIX],
             "items": items, "uploads": uploads, "errors": errors, "openai": bool(env("LLM_BACKUP_KEY"))}
 
 
-PS_WAIT = ("Карточки PlayStation — когда запустим объявления PS: шаблон объявления и фото возьмём с первых объявлений PS. "
-           "Лимит картинок в день общий с Xbox.")
+async def ps_products(d) -> list[dict]:
+    """Товары PS для формы: позиции кабинета PS без скрытых, цена — действующая из прайса PS."""
+    from shared import ps
+    rows = await d.fetch(
+        "SELECT s.sku, s.console, s.tariff, s.ea, s.months, p.price_rub FROM ps.skus s JOIN LATERAL (SELECT price_rub FROM "
+        "ps.prices WHERE sku = s.sku AND valid_from <= now() ORDER BY valid_from DESC, id DESC LIMIT 1) p ON true "
+        "WHERE s.show <> 'off' ORDER BY s.sort, s.sku")
+    return [{"code": r["sku"], "title": ps.title(r["console"], r["tariff"], r["ea"], r["months"]),
+             "months": [{"months": r["months"], "price": int(r["price_rub"])}]} for r in rows]
+
 
 
 @router.post("/new")
 async def create(body: NewIn, u=Depends(user), d=Depends(db)):
     from services.panel import psdb
-    if psdb.is_ps(d):
-        raise HTTPException(409, PS_WAIT)
+    plat = "ps" if psdb.is_ps(d) else "xbox"
     if body.shop not in PREFIX:
         raise HTTPException(400, "нет такого магазина")
     cfg = await settings(d)
-    if body.product not in cfg["products"]:
+    if plat == "ps":
+        p = next((x for x in await ps_products(d) if x["code"] == body.product), None)
+        if not p:
+            raise HTTPException(400, "нет такой позиции в кабинете PS (или она скрыта)")
+        m = p["months"][0]
+        if body.months != m["months"]:
+            raise HTTPException(400, f"у этой позиции срок {m['months']} мес")
+        price = m["price"]
+    elif body.product not in cfg["products"]:
         raise HTTPException(400, "этот товар выключен в настройках")
-    price = await d.fetchval(f"SELECT price_rub FROM {CATALOG[body.shop]}.prices WHERE product=$1 AND months=$2",
-                             body.product, body.months)
+    else:
+        price = await d.fetchval(f"SELECT price_rub FROM {CATALOG[body.shop]}.prices WHERE product=$1 AND months=$2",
+                                 body.product, body.months)
     if not price:
         raise HTTPException(400, "нет цены на этот срок в прайсе магазина")
     left = float(cfg["day_limit_usd"]) - await spent_today(d)
@@ -1048,11 +1203,11 @@ async def create(body: NewIn, u=Depends(user), d=Depends(db)):
         for _ in range(body.count):
             i = await con.fetchval(
                 "INSERT INTO cards.items (shop, product, months, price_rub, occasion, highlight, wishes, city, photos_planned, "
-                "created_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id", body.shop, body.product, body.months,
+                "created_by, plat) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id", body.shop, body.product, body.months,
                 price, body.occasion.strip() or "Без повода", body.highlight.strip(), body.wishes.strip(), body.city.strip(),
-                body.photos, u["login"])
+                body.photos, u["login"], plat)
             await con.execute("UPDATE cards.items SET ad_key=$2 WHERE id=$1", i,
-                              f"{CODE[body.shop]}-CARD-{datetime.now(MSK):%Y%m%d}-{i:05d}")
+                              f"{CODE[body.shop]}-{'PS' if plat == 'ps' else 'CARD'}-{datetime.now(MSK):%Y%m%d}-{i:05d}")
             ids.append(i)
     await note(d, u["login"], "new", ",".join(map(str, ids)), body.model_dump())
     return {"ids": ids, "est_usd": round(need, 2), "left_usd": round(left, 2),

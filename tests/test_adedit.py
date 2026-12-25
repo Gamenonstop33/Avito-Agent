@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 import pytest
 
 from services.panel import adedit, cards
+from tests.test_cards import PSV
 
 FEED = """<?xml version='1.0' encoding='utf-8'?>
 <Ads formatVersion="3" target="Avito.ru">
@@ -47,7 +48,7 @@ def test_thumb_url():
 
 DB_URL = os.environ.get("CARDS_TEST_DATABASE_URL")
 STUBS = """
-DROP SCHEMA IF EXISTS cards CASCADE;
+DROP SCHEMA IF EXISTS cards, psv CASCADE;
 CREATE SCHEMA IF NOT EXISTS panel;
 DROP TABLE IF EXISTS panel.avito_ads, panel.avito_items_daily, panel.avito_bids, panel.sales, panel.bidder_working, panel.bidder_log;
 CREATE TABLE panel.avito_ads (item_id bigint PRIMARY KEY, shop text, title text, price int, status text, url text);
@@ -59,7 +60,8 @@ CREATE TABLE panel.bidder_working (shop text, item_id bigint PRIMARY KEY, bid nu
 CREATE TABLE panel.bidder_log (id bigserial PRIMARY KEY, item_id bigint, error text);
 INSERT INTO panel.avito_ads VALUES (1001, 'GameNonStop', 'Подписка xbox game pass ultimate', 990, 'active', 'https://avito/1001'),
     (1004, 'GameNonStop', 'Наша карточка', 4390, 'active', 'https://avito/1004'),
-    (1005, 'GameNonStop', 'Выложено руками на сайте', 1500, 'active', 'https://avito/1005');
+    (1005, 'GameNonStop', 'Выложено руками на сайте', 1500, 'active', 'https://avito/1005'),
+    (1006, 'GameNonStop', 'PS Plus Deluxe PS5 12 месяцев', 2890, 'active', 'https://avito/1006');
 INSERT INTO panel.avito_bids VALUES (1001, 'GameNonStop', 'manual', 600, 700, 300, 5000);
 INSERT INTO panel.avito_items_daily VALUES ('GameNonStop', current_date, 1001, 50, 3, 1000);
 """
@@ -115,7 +117,8 @@ def test_adedit_flow_real_db(monkeypatch, tmp_path):
 
     world = {"calls": [], "active": {1001: {"title": "Подписка xbox game pass ultimate", "price": 990},
                                      1004: {"title": "Наша карточка", "price": 4390},
-                                     1005: {"title": "Выложено руками на сайте", "price": 1500}},
+                                     1005: {"title": "Выложено руками на сайте", "price": 1500},
+                                     1006: {"title": "PS Plus Deluxe PS5 12 месяцев", "price": 2890}},
              "current": {"upload_id": 10, "status": "success"}, "triggered": 0, "items": {}, "price_fail": False,
              "bucket": {"f/GNS.xml": FEED.encode()}}
     bids, downloads = [], []
@@ -150,12 +153,14 @@ def test_adedit_flow_real_db(monkeypatch, tmp_path):
         app.state.db = await asyncpg.create_pool(DB_URL, min_size=1, max_size=3)
         async with app.state.db.acquire() as con:
             await con.execute(STUBS)
+            await con.execute(PSV)
             await con.execute(cards.SCHEMA)
             await con.execute(cards.SCHEMA)
             await con.execute("INSERT INTO cards.items (shop, ad_key, product, months, price_rub, title, description, status, "
                               "avito_id) VALUES ('GameNonStop', 'GNS-CARD-X', 'console', 12, 4390, 'Наша карточка', "
                               "'<p>текст карточки</p>', 'live', 1004)")
         yield
+        await app.state.db.execute("DROP SCHEMA IF EXISTS psv CASCADE")     # виды держат panel.*, другим тестам мешают
         await app.state.db.close()
 
     app = FastAPI(lifespan=lifespan)
@@ -173,7 +178,18 @@ def test_adedit_flow_real_db(monkeypatch, tmp_path):
         items = {i["avito_id"]: i for i in lst["items"]}
         assert (items[1001]["in_feed"], items[1001]["photos"], items[1001]["bid"], items[1001]["contacts7"]) == (True, 2, 6.0, 3)
         assert items[1004]["card"] and items[1005]["in_feed"] is False and not lst["errors"]
-        assert ok(c.get("/api/cards/ads?plat=ps"))["ps"]
+        # PlayStation: тот же экран — только объявления PS; цена и ставка пишутся в обычные таблицы
+        pl = ok(c.get("/api/cards/ads?plat=ps"))
+        assert [i["avito_id"] for i in pl["items"]] == [1006] and pl["items"][0]["in_feed"] is False
+        assert c.get("/api/cards/ads/1001?plat=ps").status_code == 404
+        assert ok(c.get("/api/cards/ads/1006?plat=ps"))["title"] == "PS Plus Deluxe PS5 12 месяцев"
+        assert c.put("/api/cards/ads/1006?plat=ps", json={"title": "PS Plus Deluxe PS5 — другое"}).status_code == 409   # не в фиде
+        assert ok(c.put("/api/cards/ads/1006?plat=ps", json={"price": 2990}))["price"] == "сразу"
+        assert run(d.fetchval("SELECT price FROM panel.avito_ads WHERE item_id=1006")) == 2990
+        ok(c.post("/api/cards/ads/1006/bid?plat=ps", json={"bid": 8}))
+        assert bids[-1][0] == 1006 and run(d.fetchval("SELECT bid FROM panel.bidder_working WHERE item_id=1006")) == 8
+        assert c.post("/api/cards/ads/1001/bid?plat=ps", json={"bid": 8}).status_code == 404
+        bids.clear()
 
         a = ok(c.get("/api/cards/ads/1001"))
         assert a["description"] == "<p>Старое описание объявления A</p>" and [x["url"] for x in a["images"]] == ["https://x/a1.jpg", "https://x/a2.jpg"]

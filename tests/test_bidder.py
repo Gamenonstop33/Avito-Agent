@@ -391,6 +391,7 @@ def test_step5_watch_alerts(monkeypatch):
     async def alert(d, text, *a, **kw):
         sent.append(text)
     monkeypatch.setattr(bidder.alerts, "send_alert", alert)
+    monkeypatch.setattr(bidder, "VK_ALERTS_ENABLED", True)   # с 10.12 в ВК выключено — проверяем саму логику
 
     class D:
         def __init__(self):

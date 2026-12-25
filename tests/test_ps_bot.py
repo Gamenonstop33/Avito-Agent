@@ -273,3 +273,36 @@ def test_bot_flow_real_db(monkeypatch):
             await db.close()
 
     asyncio.run(run())
+
+
+def test_loyal_nudge_skips_ps_chats(monkeypatch):
+    """Обзор 25.12: «скидка 100 ₽ постоянному» — Xbox-акция; в чате PS бот PS о ней не знает и выставил бы полную цену."""
+    from services.dialog import worker
+    from shared import crm
+
+    class DB:
+        def __init__(self):
+            self.out = []
+
+        async def fetch(self, sql, *a):
+            if "FROM dialog.chats c" in sql:
+                return [{"chat_id": "ps-title", "account_id": 1, "client_id": 11, "item_title": "PS Plus Deluxe PS5 12 мес", "ps_at": None},
+                        {"chat_id": "ps-said", "account_id": 1, "client_id": 12, "item_title": "Xbox Game Pass Ultimate", "ps_at": datetime.now(timezone.utc)},
+                        {"chat_id": "xbox", "account_id": 1, "client_id": 13, "item_title": "Xbox Game Pass Ultimate", "ps_at": None}]
+            return []
+
+        async def execute(self, sql, *a):
+            if "gateway.outbox" in sql:
+                self.out.append(a[1])
+
+    async def no(*a, **kw):
+        return False
+
+    async def none(*a, **kw):
+        return None
+    monkeypatch.setattr(crm, "is_new", no)
+    monkeypatch.setattr(sales, "open_order", none)
+    w = worker.Dialog.__new__(worker.Dialog)
+    w.db = DB()
+    asyncio.run(w.loyal_watch())
+    assert w.db.out == ["xbox"]

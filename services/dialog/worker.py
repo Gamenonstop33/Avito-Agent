@@ -1949,7 +1949,7 @@ class Dialog:
         срок (18.11, Макс: «сперва уточнить оформляем, если тишина — то уже скидочку предложить»). Новым скидка и так
         в цене; на личный аккаунт скидки нет. Не чаще раза в сутки на чат (discount_nudged_at)."""
         for c in await self.db.fetch(
-                "SELECT c.chat_id, c.account_id, g.client_id FROM dialog.chats c "
+                "SELECT c.chat_id, c.account_id, g.client_id, g.item_title, c.ps_at FROM dialog.chats c "
                 "JOIN gateway.chats g ON g.id=c.chat_id "
                 "JOIN gateway.accounts a ON a.user_id=c.account_id AND a.started_at IS NOT NULL "
                 "JOIN LATERAL (SELECT origin, text, created_at FROM gateway.messages WHERE chat_id=c.chat_id "
@@ -1961,6 +1961,8 @@ class Dialog:
                 "AND NOT EXISTS (SELECT 1 FROM gateway.outbox q WHERE q.chat_id=c.chat_id AND q.status='pending') "
                 "AND m.created_at BETWEEN now() - interval '30 minutes' AND now() - $1::interval",
                 OFFER_AFTER, brain.OFFER_NUDGE, OWNER_LEADS):
+            if c["ps_at"] or ps_bot.ps_title(c["item_title"]):   # чат PS: скидки Xbox бот PS не знает — счёт ушёл бы без неё
+                continue
             if (not c["client_id"] or await crm.is_new(self.db, c["client_id"])
                     or await sales.open_order(self.db, c["chat_id"])):
                 continue

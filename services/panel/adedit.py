@@ -7,7 +7,8 @@
   весь фид магазина, закрытые не воскрешаем, выпадает больше max_drop — стоп;
 - ставка — сразу (bidder.set_bid) и становится рабочей ставкой биддера (panel.bidder_working), чтобы он не вернул прежнюю.
 Объявления, выложенные руками на сайте (их нет в фиде), — только цена и ставка: описание и фото Avito через API не отдаёт.
-Наши новые карточки правятся в самих карточках (cards.items), иначе следующая выкладка вернёт их старый текст."""
+Наши новые карточки правятся в самих карточках (cards.items), иначе следующая выкладка вернёт их старый текст.
+PlayStation (25.12) — тот же экран с ?plat=ps: читаем через psdb (видны только объявления PS), пишем в обычные таблицы."""
 import base64
 import binascii
 import hashlib
@@ -31,7 +32,6 @@ MAX_IMAGES = 10
 MAX_BYTES = 15 * 1024 * 1024
 TITLE_MAX = 50
 DESC_MAX = 7500
-PS_WAIT = "Объявлений PlayStation пока нет — правка появится вместе с ними."
 NOT_IN_FEED = ("Это объявление выложено на сайте Avito вручную, его нет в автозагрузке: здесь меняются только цена и ставка. "
                "Название, описание и фото Avito через API не отдаёт и не принимает.")
 OURS_PHOTOS = "Фото новой карточки меняются в её блоке выше: «Перерисовать» или «Догрузить фото»."
@@ -161,9 +161,9 @@ class PhotoIn(BaseModel):
     data: str = Field(max_length=MAX_BYTES * 4 // 3 + 200)
 
 
-def _no_ps(d):
-    if psdb.is_ps(d):
-        raise HTTPException(409, PS_WAIT)
+def _rw(d):
+    """Разделы PS: проверка «это объявление PS» уже прошла через psdb (виды psv только читаются) — запись в обычные таблицы."""
+    return d.raw if psdb.is_ps(d) else d
 
 
 async def _ad(d, avito_id: int):
@@ -198,8 +198,6 @@ def _edit_out(e) -> dict | None:
 
 @router.get("")
 async def ads(u=Depends(user), d=Depends(db)):
-    if psdb.is_ps(d):
-        return {"items": [], "ps": PS_WAIT, "errors": [], "next": {}}
     feeds, errors = {}, []
     for shop in cards.PREFIX:
         try:
@@ -232,7 +230,6 @@ async def ads(u=Depends(user), d=Depends(db)):
 
 @router.get("/{avito_id:int}")
 async def one(avito_id: int, u=Depends(user), d=Depends(db)):
-    _no_ps(d)
     row, ad, card = await _ad(d, avito_id)
     e = await _last_edit(d, avito_id)
     pend = e if e and e["status"] == "pending" else None
@@ -288,8 +285,8 @@ def _check_desc(s: str) -> str:
 
 @router.put("/{avito_id:int}")
 async def save(avito_id: int, body: EditIn, u=Depends(user), d=Depends(db)):
-    _no_ps(d)
     row, ad, card = await _ad(d, avito_id)
+    d = _rw(d)
     shop = row["shop"]
     out = {"ok": True, "price": None, "feed": [], "next": None}
     if card:
@@ -376,7 +373,9 @@ async def save(avito_id: int, body: EditIn, u=Depends(user), d=Depends(db)):
 
 @router.delete("/{avito_id:int}/edit")
 async def cancel(avito_id: int, u=Depends(user), d=Depends(db)):
-    _no_ps(d)
+    if not await d.fetchval("SELECT 1 FROM panel.avito_ads WHERE item_id=$1", avito_id):
+        raise HTTPException(404, "нет такого объявления")
+    d = _rw(d)
     n = await d.fetchval("WITH x AS (DELETE FROM cards.edits WHERE avito_id=$1 AND status='pending' RETURNING 1) "
                          "SELECT count(*) FROM x", avito_id)
     if not n:
@@ -387,10 +386,10 @@ async def cancel(avito_id: int, u=Depends(user), d=Depends(db)):
 
 @router.post("/{avito_id:int}/bid")
 async def set_bid(avito_id: int, body: BidIn, u=Depends(user), d=Depends(db)):
-    _no_ps(d)
     row = await d.fetchrow("SELECT * FROM panel.avito_ads WHERE item_id=$1", avito_id)
     if not row or row["shop"] not in cards.PREFIX:
         raise HTTPException(404, "нет такого объявления")
+    d = _rw(d)
     bid = round(body.bid, 2)
     b = await d.fetchrow("SELECT * FROM panel.avito_bids WHERE item_id=$1", avito_id)
     lo, hi = (b["min_penny"], b["max_penny"]) if b else (None, None)
@@ -421,7 +420,7 @@ async def set_bid(avito_id: int, body: BidIn, u=Depends(user), d=Depends(db)):
 @router.post("/photo")
 async def upload(body: PhotoIn, u=Depends(user), d=Depends(db)):
     """Своё фото для объявления: JPEG до 1920 px; в бакет уходит при выкладке фида."""
-    _no_ps(d)
+    d = _rw(d)
     if body.shop not in cards.PREFIX:
         raise HTTPException(400, "нет такого магазина")
     raw = body.data.split(",", 1)[1] if body.data.startswith("data:") else body.data
@@ -480,7 +479,6 @@ async def _download(url: str) -> bytes:
 @router.get("/{avito_id:int}/img/{k}")
 async def thumb(avito_id: int, k: str, u=Depends(user), d=Depends(db)):
     """Миниатюра фото объявления. Качаем только адреса, которые есть в фиде этого объявления (или в его карточке)."""
-    _no_ps(d)
     row, ad, card = await _ad(d, avito_id)
     urls = images_of(ad) + (await _card_images(d, card) if card else [])
     pend = await d.fetchrow("SELECT images FROM cards.edits WHERE avito_id=$1 AND status='pending'", avito_id)
