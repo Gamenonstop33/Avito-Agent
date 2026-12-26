@@ -48,6 +48,8 @@ def test_prompt_and_parse():
     assert "UA-P3-PS5-D-12 | PS Plus Deluxe PS5 12 мес | 2890 ₽ | основная — предлагать | есть место" in p
     assert "1390 ₽ | дешевле — по просьбе | нет места" in p and "Ghost of Tsushima; God of War" in p and "24.12.2026, 2 игр" in p
     assert "Логин:" not in p                      # шаблон с данными учётки в промпт не идёт
+    # 26.12, Леонид: продаём только 12 мес, что бы ни было в объявлении; другой срок — бот отвечает сам, не Максу
+    assert "Срок — только 12 месяцев, даже если в объявлении" in p and "Не продаём: другие сроки" not in p
     assert ps_bot.parse('ответ: {"reply": "Здравствуйте!", "sku": null, "paid": false, "handoff": null}') == \
         {"reply": "Здравствуйте!", "sku": None, "paid": False, "handoff": None}
     assert ps_bot.parse('{"reply": "", "paid": "да", "handoff": " "}')["paid"] is False

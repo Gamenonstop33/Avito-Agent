@@ -183,7 +183,7 @@ function renderSerp(body, d, reload) {
       .map(([label, val], i) => ({ label, val, cls: [0, 3, 5, 6].includes(i) ? "r" : "" })),
     row: (x) => h("tr", { class: "who-" + who(x) },
       h("td", { class: isTotal ? "small" : "r" }, isTotal ? x.positions.map((p) => h("div", {}, `${d.cities[p.city]} — `, posCell(p.pos))) : x.pos),
-      h("td", {}, d.ours[x.seller_url] ? h("b", {}, x.seller) : x.seller, d.rivals[x.seller_url] ? h("span", { class: "badge warn", title: "конкурент из списка Макса" }, "конкурент") : ""),
+      h("td", {}, d.ours[x.seller_url] ? h("b", {}, x.seller) : x.seller, d.rivals[x.seller_url] ? h("span", { class: "badge warn", title: "конкурент из списка" }, "конкурент") : ""),
       h("td", {}, h("a", { href: `https://www.avito.ru/${x.item_id}`, target: "_blank", rel: "noopener noreferrer" }, x.title), x.closed ? h("span", { class: "badge bad" }, "закрыто") : ""),
       h("td", { class: "r" }, rub(x.price)),
       h("td", {}, [x.xl && h("span", { class: "badge" }, "XL"), x.promoted && h("span", { class: "badge" }, "продвинуто")]),

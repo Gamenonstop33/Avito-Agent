@@ -203,6 +203,17 @@ def is_ps_title(title: str) -> bool:
     return bool(title and PS_RX.search(title) and not XBOX_RX.search(title))
 
 
+def title_error(title: str, plat: str) -> str | None:
+    """Название пишет Макс (26.12, Леонид: «название товаров макс пишет сам»): бот и разделы PS узнают объявление по нему."""
+    if not 10 <= len(title) <= 50:
+        return "название — от 10 до 50 знаков"
+    if plat == "ps" and not is_ps_title(title):
+        return "в названии нужно PS Plus, PS4 или PS5 и без слова Xbox — иначе бот не узнает объявление"
+    if plat != "ps" and is_ps_title(title):
+        return "это название PlayStation — такое объявление делайте в разделе PlayStation"
+    return None
+
+
 CAP_TAIL = re.compile(r"(?i)(?:\s+(?:и|а|но|или|в|во|с|со|на|для|от|по|к|ко|у|о|об|из|за|без|до|не))+$")
 CAP = {"title": 30, "sub": 50}        # подписи картинок: просим 26 / 45, длиннее — переспрашиваем, потом подрезаем
 
@@ -483,7 +494,7 @@ async def reference_ad(d, shop: str, product: str) -> dict | None:
     return None
 
 
-async def ps_reference(d, sku: str) -> dict:
+async def ps_reference(d, sku: str, months: int = 12) -> dict:
     """Образец фактов для текста PS: объявлений PS на Avito нет — факты из кабинета PS (как подключаем, правила)."""
     # 25.12: пошаговую инструкцию консоли сюда не кладём — нейросеть переписывала её в объявление целиком (2500 знаков,
     # «клиент добавляет…»); инструкция уходит в чат после оплаты, в объявлении — суть подключения и правила, на «вы»
@@ -503,7 +514,7 @@ async def ps_reference(d, sku: str) -> dict:
              "Правила: " + ps_rules_text(rules)]
     if games and tariff != "essential":
         facts.append(f"В каталоге Extra сейчас около {games // 10 * 10} игр.")
-    return {"item_id": None, "title": ps.title(console, tariff, ea, 12), "text": plain("\n".join(facts))[:3000]}
+    return {"item_id": None, "title": ps.title(console, tariff, ea, months), "text": plain("\n".join(facts))[:3000]}
 
 
 async def product_info(d, shop: str, product: str) -> dict:
@@ -576,6 +587,7 @@ TEXT_SYS_PS = TEXT_SYS.replace("магазин подписок Xbox", "мага
 
 async def write_text(llm, c: dict, info: dict, ref: dict | None, avoid: list[str], gift: bool) -> dict:
     ps_ = c.get("plat") == "ps"
+    own = c.get("title")                 # 26.12: название пишет Макс — нейросеть пишет только описание и подписи под него
     want = {
         "title": ("название объявления, до 50 символов, с «PS Plus», тарифом, консолью (PS4 или PS5) и сроком; без слова "
                   "Xbox; не повторяй названия из avoid") if ps_ else
@@ -590,6 +602,9 @@ async def write_text(llm, c: dict, info: dict, ref: dict | None, avoid: list[str
             "подарок": info["note"] if gift else "", "повод": c.get("occasion") or "без повода",
             "выделить": c.get("highlight") or "", "город": c.get("city") or "", "пожелания": c.get("wishes") or "",
             "образец": ref or "нет — пиши только по вводным", "avoid": avoid[:40], "верни": want}
+    if own:
+        del want["title"], task["avoid"]
+        task["название"] = own + " (написал владелец магазина, не меняй; описание — под это название)"
     last = None
     for k in range(3):
         strict = k < 2                   # длина описания PS и подписей: переспрашиваем, на последней попытке — подрезаем
@@ -598,11 +613,11 @@ async def write_text(llm, c: dict, info: dict, ref: dict | None, avoid: list[str
                              json_mode=True, temperature=0.9, max_tokens=2500)
         try:
             j = json.loads(raw)
-            title = re.sub(r"\s+", " ", str(j.get("title") or "")).strip()
+            title = own or re.sub(r"\s+", " ", str(j.get("title") or "")).strip()
             desc = clean_html(str(j.get("description_html") or ""))
             if not 10 <= len(title) <= 50:
                 raise ValueError(f"название {len(title)} симв.")
-            if ps_ and not is_ps_title(title):
+            if ps_ and not own and not is_ps_title(title):
                 raise ValueError("в названии нужно PS Plus / PS4 / PS5 и не должно быть Xbox")
             if ps_ and XBOX_RX.search(plain(desc)):
                 raise ValueError("в описании PlayStation не должно быть Xbox")
@@ -683,14 +698,14 @@ def texts_of(c) -> dict | None:
 
 async def gen_texts(d, llm, c: dict) -> None:
     if c.get("plat") == "ps":
-        ref = await ps_reference(d, c["product"])
+        ref = await ps_reference(d, c["product"], c["months"])
         info, gift = {"title": ref["title"], "note": ""}, False
     else:
         info = await product_info(d, c["shop"], c["product"])
         gifts = await d.fetchval(f"SELECT gifts FROM {CATALOG[c['shop']]}.prices WHERE product=$1 AND months=$2", c["product"], c["months"])
         gift = bool(gifts) and bool(info["note"])            # прайс: игра в подарок у консоли от 10 мес
         ref = await reference_ad(d, c["shop"], c["product"])
-    avoid = [r["title"] for r in await d.fetch("SELECT title FROM panel.avito_ads WHERE shop=$1 AND status='active' "
+    avoid = [] if c.get("title") else [r["title"] for r in await d.fetch("SELECT title FROM panel.avito_ads WHERE shop=$1 AND status='active' "
                                                "UNION SELECT title FROM cards.items WHERE shop=$1 AND title IS NOT NULL",
                                                c["shop"]) if r["title"]]
     t = await write_text(llm, c, info, ref, avoid, gift)
@@ -730,7 +745,7 @@ async def gen_photo(d, http, model: str, p: dict, c: dict) -> None:
 async def gen_step(d, llm, http, model: str) -> bool:
     """Одно действие: тексты одной карточки или одна картинка. True — что-то сделали (сразу следующее)."""
     cfg = await settings(d)
-    c = await d.fetchrow("SELECT * FROM cards.items WHERE status IN ('queued', 'limit') AND title IS NULL ORDER BY id LIMIT 1")
+    c = await d.fetchrow("SELECT * FROM cards.items WHERE status IN ('queued', 'limit') AND description IS NULL ORDER BY id LIMIT 1")
     if c:
         await d.execute("UPDATE cards.items SET status='generating', error=NULL WHERE id=$1", c["id"])
         try:
@@ -1042,7 +1057,7 @@ async def lead(d, shop: str, cfg: dict) -> None:
                 await d.execute("UPDATE cards.items SET bid_manual=true WHERE id=$1", c["id"])
             if act["bid"] is not None:
                 ok = await bidder.set_bid(d, av, shop, int(c["avito_id"]), st["cur_bid"], act["bid"],
-                                          f"новая карточка: {act['stage']} (правило Макса 24.12)")
+                                          f"новая карточка: {act['stage']}")
                 if ok:
                     await d.execute("INSERT INTO panel.bidder_working (shop, item_id, bid, set_at, source) VALUES ($1,$2,$3,now(),"
                                     "'manual') ON CONFLICT (item_id) DO UPDATE SET bid=EXCLUDED.bid, set_at=now(), "
@@ -1097,7 +1112,9 @@ async def work_loop(d) -> None:
 class NewIn(BaseModel):
     shop: str
     product: str
-    months: int = Field(ge=1, le=36)
+    title: str = Field(min_length=10, max_length=60)      # пишет Макс; 50 — после схлопывания пробелов (title_error)
+    months: int = Field(ge=1, le=24)                       # Avito: «Срок действия» 1–24 мес
+    price_rub: int | None = Field(default=None, ge=1, le=100000)   # своя цена; нет — из прайса
     occasion: str = Field(default="Без повода", max_length=60)
     highlight: str = Field(default="", max_length=60)
     city: str = Field(default="", max_length=120)
@@ -1163,14 +1180,22 @@ async def overview(u=Depends(user), d=Depends(db)):
 
 
 async def ps_products(d) -> list[dict]:
-    """Товары PS для формы: позиции кабинета PS без скрытых, цена — действующая из прайса PS."""
+    """Товары PS для формы, как у Xbox: товар — тариф, консоль и EA, сроки — позиции кабинета PS без скрытых (26.12, Леонид:
+    «срок почему-то только на 12 мес в пс. добавь все варианты»); цена — действующая из прайса PS, sku — позиция срока."""
     from shared import ps
     rows = await d.fetch(
         "SELECT s.sku, s.console, s.tariff, s.ea, s.months, p.price_rub FROM ps.skus s JOIN LATERAL (SELECT price_rub FROM "
         "ps.prices WHERE sku = s.sku AND valid_from <= now() ORDER BY valid_from DESC, id DESC LIMIT 1) p ON true "
         "WHERE s.show <> 'off' ORDER BY s.sort, s.sku")
-    return [{"code": r["sku"], "title": ps.title(r["console"], r["tariff"], r["ea"], r["months"]),
-             "months": [{"months": r["months"], "price": int(r["price_rub"])}]} for r in rows]
+    out = {}
+    for r in rows:
+        code = r["sku"].rsplit("-", 1)[0] if r["sku"].endswith(f"-{r['months']}") else r["sku"]
+        g = out.setdefault(code, {"code": code, "title": ps.title(r["console"], r["tariff"], r["ea"], r["months"]).rsplit(" · ", 1)[0],
+                                  "months": []})
+        g["months"].append({"months": r["months"], "price": int(r["price_rub"]), "sku": r["sku"]})
+    for g in out.values():
+        g["months"].sort(key=lambda m: m["months"])
+    return list(out.values())
 
 
 
@@ -1181,21 +1206,25 @@ async def create(body: NewIn, u=Depends(user), d=Depends(db)):
     if body.shop not in PREFIX:
         raise HTTPException(400, "нет такого магазина")
     cfg = await settings(d)
+    title = re.sub(r"\s+", " ", body.title).strip()
+    if err := title_error(title, plat):
+        raise HTTPException(400, err)
+    product = body.product
     if plat == "ps":
-        p = next((x for x in await ps_products(d) if x["code"] == body.product), None)
+        p = next((x for x in await ps_products(d) if x["code"] == body.product or
+                  any(m["sku"] == body.product for m in x["months"])), None)
         if not p:
             raise HTTPException(400, "нет такой позиции в кабинете PS (или она скрыта)")
-        m = p["months"][0]
-        if body.months != m["months"]:
-            raise HTTPException(400, f"у этой позиции срок {m['months']} мес")
-        price = m["price"]
+        # срок и цену Макс ставит любые (26.12, Леонид): нет такого срока в кабинете — позиция с тем же тарифом и консолью
+        m = next((m for m in p["months"] if m["months"] == body.months), None)
+        price, product = body.price_rub or (m and m["price"]), (m or p["months"][-1])["sku"]
     elif body.product not in cfg["products"]:
         raise HTTPException(400, "этот товар выключен в настройках")
     else:
-        price = await d.fetchval(f"SELECT price_rub FROM {CATALOG[body.shop]}.prices WHERE product=$1 AND months=$2",
-                                 body.product, body.months)
+        price = body.price_rub or await d.fetchval(f"SELECT price_rub FROM {CATALOG[body.shop]}.prices WHERE product=$1 AND months=$2",
+                                                   body.product, body.months)
     if not price:
-        raise HTTPException(400, "нет цены на этот срок в прайсе магазина")
+        raise HTTPException(400, f"нет цены на {body.months} мес в прайсе — укажите цену")
     left = float(cfg["day_limit_usd"]) - await spent_today(d)
     need = body.count * body.photos * EST_PHOTO
     ids = []
@@ -1203,9 +1232,9 @@ async def create(body: NewIn, u=Depends(user), d=Depends(db)):
         for _ in range(body.count):
             i = await con.fetchval(
                 "INSERT INTO cards.items (shop, product, months, price_rub, occasion, highlight, wishes, city, photos_planned, "
-                "created_by, plat) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id", body.shop, body.product, body.months,
-                price, body.occasion.strip() or "Без повода", body.highlight.strip(), body.wishes.strip(), body.city.strip(),
-                body.photos, u["login"], plat)
+                "created_by, plat, title) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id", body.shop, product,
+                body.months, price, body.occasion.strip() or "Без повода", body.highlight.strip(), body.wishes.strip(),
+                body.city.strip(), body.photos, u["login"], plat, title)
             await con.execute("UPDATE cards.items SET ad_key=$2 WHERE id=$1", i,
                               f"{CODE[body.shop]}-{'PS' if plat == 'ps' else 'CARD'}-{datetime.now(MSK):%Y%m%d}-{i:05d}")
             ids.append(i)
@@ -1226,8 +1255,11 @@ async def edit(iid: int, body: EditIn, u=Depends(user), d=Depends(db)):
     c = await item_or_404(d, iid)
     if c["status"] not in ("draft", "approved", "live", "failed"):
         raise HTTPException(409, "сейчас править нельзя")
+    title = re.sub(r"\s+", " ", body.title).strip()
+    if err := title_error(title, c["plat"]):
+        raise HTTPException(400, err)
     await d.execute("UPDATE cards.items SET title=$2, description=$3, need_upload=(status='live'), updated_at=now() WHERE id=$1",
-                    iid, body.title.strip(), clean_html(body.description))
+                    iid, title, clean_html(body.description))
     await note(d, u["login"], "edit", iid)
     return {"ok": True}
 

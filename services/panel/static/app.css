@@ -424,6 +424,16 @@ a.tile-link { color: inherit; text-decoration: none; } a.tile-link:hover { borde
 .cards-text textarea { font: inherit; font-size: 13px; }
 .card-desc { font-size: 13px; line-height: 1.45; border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; margin-top: 4px; max-height: 340px; overflow: auto; }
 .card-desc p { margin: 0 0 8px; }
+/* 26.12: CSP панели (style-src 'self') режет атрибут style — размеры «Карточек» только классами */
+.cards-text.one { grid-template-columns: minmax(0, 1fr); align-items: start; }
+.cell-in.wide.cards-title { max-width: 520px; }
+.cards-descbox { display: grid; gap: 4px; margin-bottom: 8px; }
+.cards-descbox > .muted { font-size: 12px; }
+.card-desc.card-edit { min-height: 160px; max-height: 520px; max-width: 860px; background: var(--panel); cursor: text; }
+.card-desc.card-edit:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cell-in.cards-w110 { width: 110px; } .cell-in.cards-w140 { width: 140px; } .cell-in.cards-w100 { width: 100px; }
+.cell-in.cards-w-auto { width: auto; } .cell-in.cards-maxw260 { max-width: 260px; }
+.cards-minw240 { min-width: 240px; } .cards-minw260 { min-width: 260px; }
 .cards-acts { align-items: center; margin: 0; }
 @media (max-width: 900px) { .cards-text { grid-template-columns: 1fr; } }
 /* боковая панель: группы Xbox и PS (24.12) */

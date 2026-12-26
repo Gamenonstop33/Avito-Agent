@@ -31,6 +31,43 @@ function cardHtml(s) {
   return h("div", { class: "card-desc" }, walk(doc.body.firstChild));
 }
 
+// описание правится прямо в том виде, как в Avito, без тегов (26.12, Леонид: «описание через html убери»);
+// в разрешённые теги собираем сами, сервер ещё раз чистит (clean_html). Не трогали — уходит как было.
+function cardEditor(html) {
+  const el = cardHtml(html);
+  el.contentEditable = "true";
+  el.classList.add("card-edit");
+  const ed = { el, dirty: false, value: () => ed.dirty ? cardSerialize(el) : (html || "") };
+  el.addEventListener("focus", () => document.execCommand("defaultParagraphSeparator", false, "p"));
+  el.addEventListener("input", () => { ed.dirty = true; });
+  el.addEventListener("paste", (e) => {      // вставка — только текстом, без чужого оформления
+    e.preventDefault();
+    document.execCommand("insertText", false, (e.clipboardData || window.clipboardData).getData("text/plain"));
+  });
+  return ed;
+}
+
+function cardSerialize(root) {
+  const TAG = { P: "p", DIV: "p", BR: "br", STRONG: "strong", B: "strong", EM: "em", I: "em", UL: "ul", OL: "ol", LI: "li" };
+  const BLOCK = new Set(["P", "DIV", "UL", "OL"]);
+  const esc = (x) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const walk = (node) => [...node.childNodes].map((n) => {
+    if (n.nodeType === 3) return esc(n.textContent.replace(/\u00a0/g, " "));
+    if (n.nodeType !== 1) return "";
+    const t = TAG[n.tagName];
+    if (t === "br") return "<br>";
+    const inner = walk(n);
+    if (!t) return inner;
+    if (t === "p" && [...n.children].some((c) => BLOCK.has(c.tagName))) return inner;   // абзац в абзаце — не вкладываем
+    if ((t === "p" || t === "li") && !inner.replace(/<br>/g, "").trim()) return "";      // пустые строки от Enter
+    return `<${t}>${inner}</${t}>`;
+  }).join("");
+  return walk(root).trim();
+}
+
+const cardDescBox = (ed) => h("div", { class: "cards-descbox" },
+  h("span", { class: "muted" }, "Описание — как будет в Avito, правьте прямо здесь"), ed.el);
+
 function cardsView() {
   const page = h("div", { class: "page wide" });
   const body = h("div", {}, h("div", { class: "empty" }, "Загрузка…"));
@@ -116,7 +153,11 @@ function cardsForm(d, reload) {
   const cfg = d.settings;
   const err = h("div", { class: "err", hidden: true });
   const shop = cardSel("shop", d.shops.map((s) => [s.shop, s.shop]), d.shops[0]?.shop);
-  const product = h("select", { name: "product" }), months = h("select", { name: "months" });
+  const product = h("select", { name: "product" });
+  // срок и цену Макс ставит любые (26.12, Леонид); подсказка и цена по умолчанию — из прайса
+  const months = h("input", { name: "months", type: "number", min: 1, max: 24, step: 1, value: 12, required: true, class: "cell-in", list: "cards-months" });
+  const mlist = h("datalist", { id: "cards-months" });
+  const price = h("input", { name: "price", type: "number", min: 1, max: 100000, step: 1, required: true, class: "cell-in cards-w110" });
   const [occ, occOwn, occVal] = cardPick("occasion", cfg.occasions, cfg.occasions[0]);
   const [hl, hlOwn, hlVal] = cardPick("highlight", ["", ...cfg.highlights], cfg.highlights[0]);
   hl.querySelector("option").textContent = "ничего особого";
@@ -124,9 +165,13 @@ function cardsForm(d, reload) {
   const cityBox = h("span", { class: "cards-inline" });
   const count = h("input", { name: "count", type: "number", min: 1, max: 20, value: 1, class: "cell-in" });
   const photos = h("input", { name: "photos", type: "number", min: 1, max: 5, value: cfg.test_photos, class: "cell-in" });
+  // название пишет Макс (26.12): бот и разделы PS узнают объявление по названию
+  const title = h("input", { name: "title", class: "cell-in wide cards-title", maxlength: 50, required: true, minlength: 10,
+    placeholder: d.plat === "ps" ? "например: PS Plus Deluxe PS5 на 12 месяцев" : "например: Xbox Game Pass Ultimate на 12 месяцев" });
+  const tcnt = h("span", { class: "muted" }, " · 0/50");
+  title.oninput = () => { tcnt.textContent = ` · ${title.value.length}/50`; };
   const wishes = h("textarea", { name: "wishes", rows: 2, class: "cell-in wide", maxlength: 1500,
     placeholder: "необязательно: о чём ещё сказать в тексте или что нарисовать (например: «акцент на семейный подарок», «больше снега»)" });
-  const est = h("div", { class: "card-hint" });
   const S = () => d.shops.find((s) => s.shop === shop.value) || d.shops[0];
   const fillProducts = () => {
     product.replaceChildren(...S().products.map((p) => h("option", { value: p.code }, CARD_PRODUCT[p.code] ? `${CARD_PRODUCT[p.code]} — ${p.title}` : p.title)));
@@ -134,32 +179,38 @@ function cardsForm(d, reload) {
     cityBox.replaceChildren(city, cityOwn);
     fillMonths();
   };
+  const list = () => S().products.find((x) => x.code === product.value)?.months || [];
   const fillMonths = () => {
-    const p = S().products.find((x) => x.code === product.value);
-    months.replaceChildren(...(p?.months || []).map((m) => h("option", { value: m.months, selected: m.months === 12 }, `${m.months} мес — ${rub(m.price)}`)));
-    calc();
+    const l = list();
+    mlist.replaceChildren(...l.map((m) => h("option", { value: m.months }, `${m.months} мес — ${rub(m.price)}`)));
+    if (l.length && !l.some((m) => m.months === +months.value)) months.value = (l.find((m) => m.months === 12) || l[l.length - 1]).months;
+    fillPrice();
   };
-  const calc = () => {
-    const n = (+count.value || 0) * (+photos.value || 0), cost = n * d.est_photo, left = cfg.day_limit_usd - d.spent_today;
-    est.textContent = `Картинок: ${n}, ≈ ${usd(cost)}. На сегодня осталось ${usd(left)}` + (cost > left ? " — остальное дорисуется завтра." : ".") +
-      " Цена — из прайса магазина. Тексты у всех объявлений разные.";
+  // цена из прайса подставляется сама; своя (набрали руками) — не трогаем; срока нет в прайсе — пусто, вписать свою
+  const fillPrice = () => {
+    const m = list().find((x) => x.months === +months.value);
+    if (m && (price.dataset.auto || !price.value)) { price.value = m.price; price.dataset.auto = "1"; }
+    else if (!m && price.dataset.auto) { price.value = ""; delete price.dataset.auto; }
   };
-  shop.onchange = fillProducts; product.onchange = fillMonths; count.oninput = calc; photos.oninput = calc;
+  price.oninput = () => { delete price.dataset.auto; };
+  shop.onchange = fillProducts; product.onchange = fillMonths;
+  months.oninput = fillPrice;
   fillProducts();
   const f = h("form", { class: "card", autocomplete: "off" }, h("h3", {}, "Новые объявления"),
-    h("div", { class: "card-hint" }, `Тест — ${cfg.test_photos} фото (Макс: «одну-две фото и смотреть»); если пойдут просмотры и контакты, остальные фото дорисуются и догрузятся сами. ` +
+    h("div", { class: "card-hint" }, `Тест — ${cfg.test_photos} фото; если пойдут просмотры и контакты, остальные фото дорисуются и догрузятся сами. ` +
       "Сначала черновик: проверьте текст и фото, потом «Выложить». Только в пакет размещений: если Avito спишет деньги отдельно, выкладка встанет на паузу. " +
       "Выкладка отправляет в Avito весь фид магазина: описания старых объявлений, поправленные прямо на сайте Avito, вернутся к тексту из фида."),
-    h("div", { class: "form-row" }, cardLbl("Магазин", shop), cardLbl("Товар", product), cardLbl("Срок и цена", months)),
+    h("div", { class: "form-row" }, cardLbl("Магазин", shop), cardLbl("Товар", product), cardLbl("Срок, мес", h("span", { class: "cards-inline" }, months, mlist)), cardLbl("Цена, ₽", price)),
+    h("div", { class: "form-row" }, cardLbl(h("span", {}, d.plat === "ps" ? "Название — с PS Plus / PS4 / PS5, без Xbox" : "Название", tcnt), title, "grow")),
     h("div", { class: "form-row" }, cardLbl("Повод", h("span", { class: "cards-inline" }, occ, occOwn)),
       cardLbl("Что выделить", h("span", { class: "cards-inline" }, hl, hlOwn)), cardLbl("Город", cityBox)),
     h("div", { class: "form-row" }, cardLbl("Сколько объявлений", count), cardLbl("Фото в каждом", photos), cardLbl("Пожелания", wishes, "grow")),
-    est, err, h("button", { class: "btn primary", type: "submit" }, "Сделать черновики"));
+    err, h("button", { class: "btn primary", type: "submit" }, "Сделать черновики"));
   f.onsubmit = async (e) => {
     e.preventDefault(); err.hidden = true;
     const btn = f.querySelector("button[type=submit]"); btn.disabled = true;
     try {
-      const r = await api("/api/cards/new", { method: "POST", body: { shop: shop.value, product: product.value, months: +months.value,
+      const r = await api("/api/cards/new", { method: "POST", body: { shop: shop.value, product: product.value, months: +months.value, price_rub: +price.value, title: title.value.trim(),
         occasion: occVal() || "Без повода", highlight: hlVal(), city: cityVal(), count: +count.value, photos: +photos.value, wishes: wishes.value } });
       toast(`В очереди: ${r.ids.length}`); if (r.warn) alert(r.warn); reload();
     } catch (x) { err.textContent = x.message; err.hidden = false; }
@@ -180,16 +231,14 @@ function cardPhotos(i, reload, editable) {
 }
 
 function cardDraft(i, d, reload) {
-  const title = h("input", { class: "cell-in wide", value: i.title || "", maxlength: 50 });
-  const desc = h("textarea", { class: "cell-in wide", rows: 10 }, i.description || "");
-  const preview = h("div", {}, cardHtml(i.description));
-  desc.oninput = () => preview.replaceChildren(cardHtml(desc.value));
-  const at = h("input", { type: "datetime-local", class: "cell-in", style: "width:auto" });
+  const title = h("input", { class: "cell-in wide cards-title", value: i.title || "", maxlength: 50 });
+  const ed = cardEditor(i.description);
+  const at = h("input", { type: "datetime-local", class: "cell-in cards-w-auto" });
   const ready = i.photos.length && i.photos.every((p) => p.status === "ready");
-  const save = async () => { await api(`/api/cards/${i.id}`, { method: "PUT", body: { title: title.value, description: desc.value } }); };
+  const save = async () => { await api(`/api/cards/${i.id}`, { method: "PUT", body: { title: title.value, description: ed.value() } }); };
   const approve = async (when_) => {
     try {
-      if (title.value !== (i.title || "") || desc.value !== (i.description || "")) await save();
+      if (title.value !== (i.title || "") || ed.dirty) await save();
       await api(`/api/cards/${i.id}/approve`, { method: "POST", body: { at: when_ } });
       toast(when_ ? "Выложится в указанное время" : "Уйдёт в ближайшую выкладку"); reload();
     } catch (e) { alert(e.message); }
@@ -200,12 +249,11 @@ function cardDraft(i, d, reload) {
       h("span", { class: "more muted" }, [i.occasion, i.highlight, i.city].filter(Boolean).join(" · ") + ` · картинки ${usd(i.cost_usd)}`)),
     i.error ? h("div", { class: "err" }, i.error) : "",
     cardPhotos(i, reload, true),
-    i.title != null ? h("div", { class: "cards-text" },
-      h("div", {}, cardLbl("Название (до 50 знаков)", title), cardLbl("Описание — HTML: <p>, <strong>, <ul><li>, <br>", desc)),
-      h("div", {}, h("div", { class: "muted" }, "Как будет в Avito:"), preview)) : "",
+    i.description != null ? h("div", { class: "cards-text one" },
+      cardLbl("Название (до 50 знаков)", title), cardDescBox(ed)) : "",
     h("div", { class: "form-row cards-acts" },
-      i.title != null ? h("button", { class: "btn small", onclick: async () => { try { await save(); toast("Текст сохранён"); reload(); } catch (e) { alert(e.message); } } }, "Сохранить текст") : "",
-      i.title != null ? h("button", { class: "btn small", title: "Нейросеть дорисует фото до полного набора", onclick: () => cardAct(`/api/cards/${i.id}/more`, {}, reload, "Дорисовываются") }, "Ещё фото") : "",
+      i.description != null ? h("button", { class: "btn small", onclick: async () => { try { await save(); toast("Текст сохранён"); reload(); } catch (e) { alert(e.message); } } }, "Сохранить текст") : "",
+      i.description != null ? h("button", { class: "btn small", title: "Нейросеть дорисует фото до полного набора", onclick: () => cardAct(`/api/cards/${i.id}/more`, {}, reload, "Дорисовываются") }, "Ещё фото") : "",
       ready && i.status === "draft" ? h("button", { class: "btn primary", onclick: () => approve(null) }, "Выложить") : "",
       ready && i.status === "draft" ? h("span", { class: "cards-inline" }, at, h("button", { class: "btn small", onclick: () => {
         if (!at.value) return alert("Выберите дату и время (МСК)");
@@ -224,7 +272,7 @@ function cardsTable(items, withStats, reload) {
       : [{ label: "Фото" }, { label: "Когда", val: (i) => i.publish_at || i.created_at }]), { label: "" }];
   const row = (i) => {
     const s = st(i);
-    const name = i.url ? h("a", { href: i.url, target: "_blank", rel: "noopener" }, i.title || i.ad_key) : (i.title || "пишется текст…");
+    const name = i.url ? h("a", { href: i.url, target: "_blank", rel: "noopener" }, i.title || i.ad_key) : (i.description != null ? i.title : `${i.title || ""} — пишется текст…`);
     const ready = i.photos.filter((p) => p.status === "ready").length;
     const acts = [];
     if (i.status === "live") {
@@ -234,7 +282,7 @@ function cardsTable(items, withStats, reload) {
       acts.push(h("button", { class: "btn small", onclick: () => confirm("Убрать из очереди?") && cardAct(`/api/cards/${i.id}/remove`, {}, reload, "Убрано") }, "Убрать"));
     }
     return h("tr", {}, h("td", {}, i.id), h("td", {}, i.shop === "GameNonStop" ? "ГНС" : "Премиум"),
-      h("td", { class: "wrap", style: "min-width:240px" }, name, h("div", { class: "muted" }, `${cardProduct(i.product)}, ${i.months} мес, ${rub(i.price_rub)}`)),
+      h("td", { class: "wrap cards-minw240" }, name, h("div", { class: "muted" }, `${cardProduct(i.product)}, ${i.months} мес, ${rub(i.price_rub)}`)),
       h("td", { class: "wrap" }, CARD_STATUS[i.status] || i.status, i.reason && i.status !== "live" ? h("div", { class: "muted" }, i.reason) : "",
         i.error ? h("div", { class: "err" }, i.error) : "", i.need_upload ? h("div", { class: "muted" }, "правки уйдут в ближайшую выкладку") : ""),
       ...(withStats ? [h("td", {}, i.published_at ? when(i.published_at) : "—"), h("td", {}, num(s.views)), h("td", {}, num(s.contacts)),
@@ -252,7 +300,7 @@ function cardsSettings(d, reload) {
   const n = (k, label, attrs = {}) => cardLbl(label, h("input", { name: k, type: "number", value: c[k], class: "cell-in", step: "any", ...attrs }));
   const t = (k, label, value) => cardLbl(label, h("input", { name: k, value, class: "cell-in wide" }), "grow");
   const f = h("form", { class: "card" }, h("h3", {}, "Настройки"),
-    h("div", { class: "card-hint" }, "Правило ставок — Макс 24.12. Списки — через запятую."),
+    h("div", { class: "card-hint" }, "Списки — через запятую."),
     h("div", { class: "form-row" }, n("day_limit_usd", "Лимит на картинки в день, $"), n("test_photos", "Фото на тест", { min: 1, max: 5 }),
       n("full_photos", "Полный набор фото", { min: 1, max: 5 })),
     h("div", { class: "form-row" }, n("start_bid", "Старт, ₽"), n("start_hours", "Старт, часов"), n("t1_bid", "Есть отклик, ₽"), n("t1_views", "…просмотров больше"),
@@ -311,7 +359,7 @@ async function adsLoad(box, openId) {
   let d;
   try { d = await api("/api/cards/ads"); } catch (e) { box.replaceChildren(h("div", { class: "empty" }, e.message)); return; }
   const editor = h("div", {});
-  const q = h("input", { class: "cell-in", placeholder: "поиск: название или номер", style: "max-width:260px" });
+  const q = h("input", { class: "cell-in cards-maxw260", placeholder: "поиск: название или номер" });
   const shop = cardSel("shop", [["", "Оба магазина"], ...Object.keys(d.next).map((s) => [s, s])], "");
   const list = h("div", {});
   const reopen = (id) => adsLoad(box, id);
@@ -340,7 +388,7 @@ function adsTable(items, onEdit) {
       { label: "Ставка", val: (i) => i.bid ?? -1 }, { label: "Контакты за 7 дней", val: (i) => i.contacts7 }, { label: "Фото", val: (i) => i.photos },
       { label: "Правка", val: (i) => i.edit?.status || "" }, { label: "" }],
     row: (i) => h("tr", {},
-      h("td", { class: "wrap", style: "min-width:260px" },
+      h("td", { class: "wrap cards-minw260" },
         i.url ? h("a", { href: i.url, target: "_blank", rel: "noopener" }, i.title || i.avito_id) : (i.title || i.avito_id),
         h("div", { class: "muted" }, `№${i.avito_id}`, i.card ? ` · новая карточка №${i.card}` : "",
           i.in_feed === false ? " · выложено на сайте вручную: только цена и ставка" : "")),
@@ -362,14 +410,12 @@ async function adsEdit(id, box, reopen) {
   let a;
   try { a = await api(`/api/cards/ads/${id}`); } catch (e) { box.replaceChildren(h("div", { class: "card err" }, e.message)); return; }
   const locked = !a.in_feed, card = a.card != null, photoEdit = !locked && !card;
-  const title = h("input", { class: "cell-in wide", value: a.title || "", maxlength: 50 });
+  const title = h("input", { class: "cell-in wide cards-title", value: a.title || "", maxlength: 50 });
   const cnt = h("span", { class: "muted" });
   const count = () => { cnt.textContent = ` · ${title.value.length}/50`; };
   title.oninput = count; count();
-  const price = h("input", { class: "cell-in", type: "number", min: 1, step: 1, value: a.price ?? "", style: "width:140px" });
-  const desc = h("textarea", { class: "cell-in wide", rows: 12 }, a.description || "");
-  const preview = h("div", {}, cardHtml(a.description));
-  desc.oninput = () => preview.replaceChildren(cardHtml(desc.value));
+  const price = h("input", { class: "cell-in cards-w140", type: "number", min: 1, step: 1, value: a.price ?? "" });
+  const ed = cardEditor(a.description);
 
   // фото: порядок, убрать, добавить своё (первое — обложка)
   let imgs = a.images.map((x) => ({ ...x }));
@@ -402,7 +448,7 @@ async function adsEdit(id, box, reopen) {
   const save = async (ev) => {
     const btn = ev.currentTarget;
     const body = { price: price.value ? Math.round(+price.value) : null };
-    if (!locked) Object.assign(body, { title: title.value, description: desc.value });
+    if (!locked) Object.assign(body, { title: title.value, description: ed.value() });
     if (photoEdit) body.images = imgs.map((x) => x.photo ? { photo: x.photo } : { url: x.url });
     btn.disabled = true;
     try {
@@ -421,7 +467,7 @@ async function adsEdit(id, box, reopen) {
   };
 
   const b = a.bid;
-  const bid = h("input", { class: "cell-in", type: "number", min: b.min || 1, max: b.max || 500, step: 1, value: b.bid ?? "", style: "width:100px" });
+  const bid = h("input", { class: "cell-in cards-w100", type: "number", min: b.min || 1, max: b.max || 500, step: 1, value: b.bid ?? "" });
   const setBid = async (ev) => {
     const v = +bid.value;
     if (!v) return alert("Введите ставку");
@@ -448,12 +494,10 @@ async function adsEdit(id, box, reopen) {
     state ? h("div", { class: e.status === "failed" ? "err" : "card-hint ads-state" }, state,
       e.status === "pending" ? h("button", { class: "btn small", type: "button", onclick: cancel }, "Отменить правку") : "") : "",
     locked ? "" : photos,
-    h("div", { class: "cards-text" },
-      h("div", {},
-        locked ? "" : cardLbl(h("span", {}, "Название", cnt), title),
-        cardLbl("Цена, ₽", price),
-        locked ? "" : cardLbl("Описание — HTML: <p>, <strong>, <ul><li>, <br>", desc)),
-      locked ? h("div", {}) : h("div", {}, h("div", { class: "muted" }, "Как будет в Avito:"), preview)),
+    h("div", { class: "cards-text one" },
+      locked ? "" : cardLbl(h("span", {}, "Название", cnt), title),
+      cardLbl("Цена, ₽", price),
+      locked ? "" : cardDescBox(ed)),
     h("div", { class: "form-row cards-acts" }, h("button", { class: "btn primary", type: "button", onclick: save }, "Сохранить")),
     h("div", { class: "form-row cards-acts ads-bid" }, h("b", {}, "Ставка, ₽"), bid,
       h("button", { class: "btn small", type: "button", onclick: setBid }, "Поставить"),

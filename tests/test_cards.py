@@ -283,6 +283,7 @@ def test_cards_flow_real_db(monkeypatch, tmp_path):
             LLM.n += 1
             task = json.loads(messages[-1]["content"])
             assert task["образец"]["item_id"] == 1001 and "подключаем" in task["образец"]["text"]
+            assert "title" not in task["верни"] and task["название"].startswith("Xbox Game Pass Ultimate")   # название — от Макса
             return json.dumps({"title": f"Xbox Game Pass Ultimate {task['срок']} №{LLM.n}",
                                "description_html": "<p>" + "Играйте со своего профиля. " * 15 + f"Цена {task['цена_за_весь_срок']}.</p>",
                                "gift": {"title": "подарок", "sub": "к празднику"}, "profile": {"title": "свой профиль", "sub": "5 минут"},
@@ -336,20 +337,28 @@ def test_cards_flow_real_db(monkeypatch, tmp_path):
         o = ok(c.get("/api/cards"))
         gns = [s for s in o["shops"] if s["shop"] == "GameNonStop"][0]
         assert [p["code"] for p in gns["products"]] == ["console", "pc"] and o["spent_today"] == 0
-        assert c.post("/api/cards/new", json={"shop": "GameNonStop", "product": "console", "months": 5}).status_code == 400
-        r = ok(c.post("/api/cards/new", json={"shop": "GameNonStop", "product": "console", "months": 12, "occasion": "Новый год",
+        T = "Xbox Game Pass Ultimate на 12 месяцев"
+        assert c.post("/api/cards/new", json={"shop": "GameNonStop", "product": "console", "months": 5, "title": T}).status_code == 400
+        r5 = ok(c.post("/api/cards/new", json={"shop": "GameNonStop", "product": "console", "months": 5, "price_rub": 1990, "title": T}))
+        assert run(d.fetchrow("SELECT months, price_rub FROM cards.items WHERE id=$1", r5["ids"][0])) == (5, 1990)
+        run(d.execute("DELETE FROM cards.items WHERE id=$1", r5["ids"][0]))
+        assert c.post("/api/cards/new", json={"shop": "GameNonStop", "product": "console", "months": 12}).status_code == 422   # без названия
+        assert c.post("/api/cards/new", json={"shop": "GameNonStop", "product": "console", "months": 12,
+                                              "title": "PS Plus Deluxe PS5 12 месяцев"}).status_code == 400     # это PS — в раздел PS
+        r = ok(c.post("/api/cards/new", json={"shop": "GameNonStop", "product": "console", "months": 12, "title": "  " + T + " ", "occasion": "Новый год",
                                               "highlight": "Гарантия", "count": 2, "photos": 2, "wishes": "без снеговиков"}))
         assert len(r["ids"]) == 2 and not r["warn"]
         run(gen_all())
         items = {i["id"]: i for i in ok(c.get("/api/cards"))["items"]}
         a, b = items[r["ids"][0]], items[r["ids"][1]]
-        assert a["status"] == b["status"] == "draft" and a["title"] != b["title"]
+        assert a["status"] == b["status"] == "draft" and a["title"] == b["title"] == T
         assert [p["role"] for p in a["photos"]] == ["cover", "guarantee"] and a["cost_usd"] == 0.4
         assert ok(c.get("/api/cards"))["spent_today"] == 0.8
         assert c.get(f"/api/cards/photo/{a['photos'][0]['id']}").content == jpeg()
         # лимит дня: осталось меньше цены картинки — ждём завтра; подняли — дорисовали
         ok(c.put("/api/cards/settings", json={"values": {"day_limit_usd": 0.9}}))
-        r2 = ok(c.post("/api/cards/new", json={"shop": "GameNonStop", "product": "console", "months": 6, "count": 1, "photos": 1}))
+        r2 = ok(c.post("/api/cards/new", json={"shop": "GameNonStop", "product": "console", "months": 6, "count": 1, "photos": 1,
+                                               "title": "Xbox Game Pass Ultimate на 6 месяцев"}))
         assert r2["warn"]
         run(gen_all())
         assert {i["id"]: i for i in ok(c.get("/api/cards"))["items"]}[r2["ids"][0]]["status"] == "limit"
@@ -484,9 +493,9 @@ def test_cards_ps_real_db(monkeypatch, tmp_path):
         async def chat(self, messages, **kw):
             task = json.loads(messages[-1]["content"])
             tasks.append((messages[0]["content"], task))
-            title = "Xbox и PS Plus Deluxe PS5 12 мес" if len(tasks) == 1 else "PS Plus Deluxe + EA Play PS5 на 12 месяцев"
-            return json.dumps({"title": title,
-                               "description_html": "<p>" + "Аккаунт с подпиской на вашу консоль. " * 12
+            bad = "Работает как Xbox Game Pass. " if len(tasks) == 1 else ""          # первый ответ с Xbox — переписывает
+            return json.dumps({"title": "Нейросеть своё название не ставит",
+                               "description_html": "<p>" + bad + "Аккаунт с подпиской на вашу консоль. " * 12
                                                    + f"Цена {task['цена_за_весь_срок']}.</p>",
                                "gift": {"title": "подарок", "sub": ""}, "profile": {"title": "своя консоль", "sub": "5 минут"},
                                "guarantee": {"title": "поддержка", "sub": "пишите в чат"}})
@@ -531,27 +540,53 @@ def test_cards_ps_real_db(monkeypatch, tmp_path):
         o = ok(c.get("/api/cards?plat=ps"))
         assert o["plat"] == "ps" and o["items"] == []
         pm = [s_ for s_ in o["shops"] if s_["shop"] == "PREMIUM MARKET"][0]
-        assert [p["code"] for p in pm["products"]][:2] == ["UA-P3-PS4-D-12", "UA-P3-PS5-D-12"] and len(pm["products"]) == 8
-        assert pm["products"][1]["months"] == [{"months": 12, "price": 2890}]
+        assert [p["code"] for p in pm["products"]][:2] == ["UA-P3-PS4-D", "UA-P3-PS5-D"] and len(pm["products"]) == 8
+        assert pm["products"][1] == {"code": "UA-P3-PS5-D", "title": "PS Plus Deluxe · PS5",
+                                     "months": [{"months": 12, "price": 2890, "sku": "UA-P3-PS5-D-12"}]}
+        # 26.12: все сроки — позиции кабинета PS на 1 и 3 мес встают в тот же товар
+        run(d.execute("INSERT INTO ps.skus (sku, console, tariff, months, sort) VALUES ('UA-P3-PS5-D-1', 'ps5', 'deluxe', 1, 2), "
+                      "('UA-P3-PS5-D-3', 'ps5', 'deluxe', 3, 2)"))
+        run(d.execute("INSERT INTO ps.prices (sku, price_rub) VALUES ('UA-P3-PS5-D-1', 590), ('UA-P3-PS5-D-3', 1290)"))
+        pm = [s_ for s_ in ok(c.get("/api/cards?plat=ps"))["shops"] if s_["shop"] == "PREMIUM MARKET"][0]
+        assert len(pm["products"]) == 8 and [(m["months"], m["price"], m["sku"]) for m in pm["products"][1]["months"]] == [
+            (1, 590, "UA-P3-PS5-D-1"), (3, 1290, "UA-P3-PS5-D-3"), (12, 2890, "UA-P3-PS5-D-12")]
+        T = "PS Plus Deluxe PS5 на 1 месяц"
+        r1 = ok(c.post("/api/cards/new?plat=ps", json={"shop": "GameNonStop", "product": "UA-P3-PS5-D", "months": 1, "title": T}))
+        it = run(d.fetchrow("SELECT * FROM cards.items WHERE id=$1", r1["ids"][0]))
+        assert (it["product"], it["months"], it["price_rub"], it["title"]) == ("UA-P3-PS5-D-1", 1, 590, T)
+        assert cards.ps_cover_texts(dict(it))["big"] == "1 МЕСЯЦ"
+        ok(c.post(f"/api/cards/{it['id']}/remove?plat=ps"))
+        run(d.execute("DELETE FROM cards.items WHERE id=$1", it["id"]))
         assert [i["title"] for i in ok(c.get("/api/cards"))["items"]] == ["Xbox карточка"]
-        # позиции PS — только из кабинета PS и со своим сроком; скрытую не продаём
-        assert c.post("/api/cards/new?plat=ps", json={"shop": "GameNonStop", "product": "console", "months": 12}).status_code == 400
-        assert c.post("/api/cards/new?plat=ps", json={"shop": "GameNonStop", "product": "UA-P3-PS5-D-12", "months": 6}).status_code == 400
+        # позиции PS — только из кабинета PS и со своими сроками; скрытую не продаём; название — PS и без Xbox
+        T = "PS Plus Deluxe + EA Play PS5 на 12 месяцев"
+        post = lambda **kw: c.post("/api/cards/new?plat=ps", json={"shop": "GameNonStop", "title": T, **kw})
+        assert post(product="console", months=12).status_code == 400
+        assert post(product="UA-P3-PS5-D-12", months=6).status_code == 400           # нет срока в кабинете и цены
+        assert post(product="UA-P3-PS5-D-EA", months=25, price_rub=900).status_code == 422   # Avito — до 24 мес
+        # своя цена и срок (26.12): позиция — с тем же тарифом и консолью
+        r6 = ok(post(product="UA-P3-PS5-D-EA", months=6, price_rub=1990))
+        it = run(d.fetchrow("SELECT * FROM cards.items WHERE id=$1", r6["ids"][0]))
+        assert (it["product"], it["months"], it["price_rub"]) == ("UA-P3-PS5-D-EA-12", 6, 1990)
+        assert cards.ps_cover_texts(dict(it))["big"] == "6 МЕСЯЦЕВ" and cards.ps_cover_texts(dict(it))["badge"] == "1990 ₽"
+        run(d.execute("DELETE FROM cards.items WHERE id=$1", it["id"]))
+        assert "Xbox" in post(product="UA-P3-PS5-D-EA", months=12, title="Xbox и PS Plus Deluxe PS5 12 мес").json()["detail"]
+        assert post(product="UA-P3-PS5-D-EA", months=12, title="Подписка на 12 месяцев").status_code == 400
         run(d.execute("UPDATE ps.skus SET show='off' WHERE sku='UA-P3-PS4-X-12'"))
-        assert c.post("/api/cards/new?plat=ps", json={"shop": "GameNonStop", "product": "UA-P3-PS4-X-12", "months": 12}).status_code == 400
-        assert c.post("/api/cards/new", json={"shop": "GameNonStop", "product": "UA-P3-PS5-D-12", "months": 12}).status_code == 400
-        r = ok(c.post("/api/cards/new?plat=ps", json={"shop": "GameNonStop", "product": "UA-P3-PS5-D-EA-12", "months": 12,
-                                                      "occasion": "Новый год", "highlight": "Гарантия", "photos": 2}))
+        assert post(product="UA-P3-PS4-X", months=12).status_code == 400
+        assert c.post("/api/cards/new", json={"shop": "GameNonStop", "product": "console", "months": 12, "title": T}).status_code == 400
+        r = ok(post(product="UA-P3-PS5-D-EA", months=12, occasion="Новый год", highlight="Гарантия", photos=2))
         it = run(d.fetchrow("SELECT * FROM cards.items WHERE id=$1", r["ids"][0]))
         assert (it["plat"], it["price_rub"], it["months"]) == ("ps", 3690, 12) and it["ad_key"].startswith("GNS-PS-")
         for _ in range(20):
             if not run(cards.gen_step(d, LLM(), object(), "gpt-image-2")):
                 break
         it = run(d.fetchrow("SELECT * FROM cards.items WHERE id=$1", r["ids"][0]))
-        assert (it["status"], it["title"]) == ("draft", "PS Plus Deluxe + EA Play PS5 на 12 месяцев")
+        assert (it["status"], it["title"], it["product"]) == ("draft", T, "UA-P3-PS5-D-EA-12")
         sys_, task = tasks[-1]
-        assert len(tasks) == 2 and "Xbox" in task["ошибка_прошлого_ответа"]          # название с Xbox — переписала
-        assert "PlayStation Plus" in sys_ and "Слово Xbox не пиши" in sys_ and "PS Plus" in task["верни"]["title"]
+        assert len(tasks) == 2 and "Xbox" in task["ошибка_прошлого_ответа"]          # описание с Xbox — переписала
+        assert "PlayStation Plus" in sys_ and "Слово Xbox не пиши" in sys_ and "title" not in task["верни"]
+        assert task["название"].startswith(T) and "avoid" not in task
         assert "резервный код" in task["образец"]["text"] and "PlayStation 5" in task["образец"]["text"]
         # без пошаговой инструкции консоли и без «клиента» — 25.12 нейросеть переписывала их в объявление
         assert "общий доступ" in task["образец"]["text"] and "Вы добавляете" in task["образец"]["text"]
@@ -567,5 +602,5 @@ def test_cards_ps_real_db(monkeypatch, tmp_path):
         run(cards.publish(d, "GameNonStop", run(cards.settings(d))))
         ad = [a for a in ET.fromstring(world["bucket"]["f/GNS.xml"]).findall("Ad") if a.findtext("Id") == it["ad_key"]][0]
         assert (ad.findtext("SubscriptionType"), ad.findtext("Platform"), ad.findtext("Price")) == ("PlayStation Plus", "PlayStation 5", "3690")
-        assert ad.findtext("Title") == "PS Plus Deluxe + EA Play PS5 на 12 месяцев" and ad.find("Localization") is None
+        assert ad.findtext("Title") == T and ad.find("Localization") is None
 
