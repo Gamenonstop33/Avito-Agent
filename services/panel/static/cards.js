@@ -71,9 +71,8 @@ const cardDescBox = (ed) => h("div", { class: "cards-descbox" },
 function cardsView() {
   const page = h("div", { class: "page wide" });
   const body = h("div", {}, h("div", { class: "empty" }, "Загрузка…"));
-  // правка действующих — вне body: body перерисовывается каждые 15 с, пока что-то рисуется, а правку терять нельзя
   page.append(h("div", { class: "page-head" }, h("h1", {}, "Карточки"),
-    h("span", { class: "dates" }, "новые объявления: нейросеть пишет и рисует, вы проверяете, дальше выкладка и ставки сами")), cardsAds(), body);
+    h("span", { class: "dates" }, "новые объявления: нейросеть пишет и рисует, вы проверяете, дальше выкладка и ставки сами")), body);
   let timer = null;
   async function load() {
     clearTimeout(timer);
@@ -337,21 +336,18 @@ function cardsUploads(d) {
 }
 
 // ---------- правка действующих объявлений ----------
-const ADS_OPEN = "cards-ads-open";
 const ADS_EDIT_ST = { pending: "ждёт выкладки", sent: "ушла в Avito", done: "применена", failed: "не прошла" };
 const ADS_FIELD = { title: "название", description: "описание", price: "цена", images: "фото" };
 
-function cardsAds() {
-  const box = h("div", {});
-  const det = h("details", { class: "card ads-edit" },
-    h("summary", {}, h("b", {}, "Действующие объявления"), h("span", { class: "muted" }, " — правка названия, цены, описания, фото и ставки")), box);
-  let loaded = false;
-  det.addEventListener("toggle", () => {
-    try { localStorage.setItem(ADS_OPEN, det.open ? "1" : ""); } catch {}
-    if (det.open && !loaded) { loaded = true; adsLoad(box); }
-  });
-  try { if (localStorage.getItem(ADS_OPEN)) det.open = true; } catch {}
-  return det;
+// 27.12 (Леонид: «вынеси»): правка действующих объявлений — свой пункт меню «Объявления» в Xbox и PS, а не свёрнутый блок
+// в «Карточках», где его не находили. В PS — объявления PS (psdb подменяет panel.avito_ads видом psv).
+function adsPageView() {
+  const page = h("div", { class: "page wide" });
+  const box = h("div", { class: "card ads-edit" });
+  page.append(h("div", { class: "page-head" }, h("h1", {}, "Объявления"),
+    h("span", { class: "dates" }, "действующие объявления: название, цена, описание, фото и ставка")), box);
+  adsLoad(box);
+  return page;
 }
 
 async function adsLoad(box, openId) {

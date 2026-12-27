@@ -370,7 +370,7 @@ input { font: inherit; color: inherit; }
 .mirror .app { flex: 1; min-height: 0; height: auto; }
 #mirror-note { padding: 6px 14px; text-align: center; font-size: 12.5px; background: var(--s1); color: #fff; }
 #mirror-note.old { background: var(--bad); }
-.mirror .side a[data-view="accounts"], .mirror .side a[data-view="mail"], .mirror .side a[data-view="ai"], .mirror .side a[data-view="costs"],
+.mirror .side a[data-view="accounts"], .mirror .side a[data-view="mail"], .mirror .side a[data-view="ai"], .mirror .side a[data-view="costs"], .mirror .side a[data-view="edit"],
 .mirror #mob, .mirror #logout, .mirror .ai-card .more { display: none; }
 .mirror #me, .mirror .bid-head .seg, .mirror .bid-scope .seg, .mirror .bid-tbl input, .mirror .bid-form { pointer-events: none; }
 .mirror .bid-actions, .mirror .bid-form button, .mirror .bid-tbl td button { display: none; }

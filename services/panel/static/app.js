@@ -109,8 +109,8 @@ async function start() {
 // ---------- разделы ----------
 // 24.12 (Леонид): две раскрывающиеся группы, Xbox и PS. У PS те же экраны на данных PS («плитки на даше, как все выглядит,
 // тоже самое»), свои — только учётки (склад, заказы и выдача) и выдача Avito; почты у PS нет
-const VIEWS = { dash: dashView, ads: adsView, serp: serpView, accounts: accountsView, mail: mailView, costs: costsView, ai: aiView, repl: replView, ps: psView, cards: cardsView };
-const PS_VIEWS = { dash: dashView, ads: adsView, serp: psSerpView, accounts: psView, ai: aiView, repl: replView, cards: cardsView, costs: costsView };
+const VIEWS = { dash: dashView, ads: adsView, serp: serpView, accounts: accountsView, mail: mailView, costs: costsView, ai: aiView, repl: replView, ps: psView, cards: cardsView, edit: adsPageView };
+const PS_VIEWS = { dash: dashView, ads: adsView, serp: psSerpView, accounts: psView, ai: aiView, repl: replView, edit: adsPageView, cards: cardsView, costs: costsView };
 const NAV_KEY = "panel-nav";
 (function buildNav() {
   const xbox = $('.nav-grp[data-grp="xbox"] .nav-items'), ps = $('.nav-grp[data-grp="ps"] .nav-items');
